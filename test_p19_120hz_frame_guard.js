@@ -677,6 +677,36 @@ async function main() {
             );
             assert(scroller.getStats().scrollAnchoringAdjustments >= 1);
 
+            // Tall in-viewport message (mes 61: itemTop < scrollTop < itemTop + prevHeight) expanding/collapsing must NOT jump scrollTop!
+            const tallSpanMes = nodes[61 - 50];
+            ro.triggerResize([{ target: tallSpanMes, height: 3500 }]);
+            // Prefix sum above mes 61 is 10*120 + 6115 = 7315; mes 61 spans 7315..10815 -> scrollTop 9200 is inside mes 61
+            env.chatEl.scrollTop = 9200;
+            scroller.update();
+            const beforeInViewportExpand = env.chatEl.scrollTop;
+            ro.triggerResize([{ target: tallSpanMes, height: 4400 }]);
+            assert.strictEqual(
+                env.chatEl.scrollTop,
+                beforeInViewportExpand,
+                'Expanding a tall message spanning the viewport top (itemTop < scrollTop < itemBottom) must cause 0 px scroll jump'
+            );
+            ro.triggerResize([{ target: tallSpanMes, height: 3500 }]);
+            assert.strictEqual(
+                env.chatEl.scrollTop,
+                beforeInViewportExpand,
+                'Collapsing a tall message spanning the viewport top must cause 0 px scroll jump'
+            );
+
+            // Active interaction guard: even if clicked message is near/above threshold, pointerdown prevents jump
+            env.chatEl.dispatchEvent({ type: 'pointerdown', target: nodes[60 - 50] });
+            const beforeClickedExpand = env.chatEl.scrollTop;
+            ro.triggerResize([{ target: nodes[60 - 50], height: 6500 }]);
+            assert.strictEqual(
+                env.chatEl.scrollTop,
+                beforeClickedExpand,
+                'Actively interacted message resize must not trigger scrollTop jump'
+            );
+
             // Live <iframe> on mesid 52 must remain protected even when scrolled to bottom
             env.chatEl.scrollTop = 10000;
             scroller.update();

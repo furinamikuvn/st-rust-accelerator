@@ -324,6 +324,22 @@ window.__runP19Benchmark = async () => {
   const driftPx = Math.abs(anchorTopAfter - anchorTopBefore);
   const scrollerStats = scroller.getStats();
 
+  // Verify tall in-viewport message (itemTop < scrollTop < itemBottom) expand/collapse produces 0 px scroll jump
+  const spanMes = chat.querySelector('.mes[mesid="24"]');
+  spanMes.style.height = '3500px';
+  await waitFrames(4);
+  const spanTop = spanMes.offsetTop - chat.offsetTop;
+  chat.scrollTop = spanTop + 1800; // Strictly inside spanMes (top 1800px above viewport, bottom 1700px visible)
+  scroller.update();
+  await waitFrames(3);
+  const inViewportScrollBefore = chat.scrollTop;
+  spanMes.style.height = '4400px';
+  await waitFrames(4);
+  const inViewportJumpExpandPx = Math.abs(chat.scrollTop - inViewportScrollBefore);
+  spanMes.style.height = '3500px';
+  await waitFrames(4);
+  const inViewportJumpCollapsePx = Math.abs(chat.scrollTop - inViewportScrollBefore);
+
   return {
     parentRafNative,
     parentCafNative,
@@ -343,6 +359,8 @@ window.__runP19Benchmark = async () => {
     anchorTopBefore: Number(anchorTopBefore.toFixed(2)),
     anchorTopAfter: Number(anchorTopAfter.toFixed(2)),
     driftPx: Number(driftPx.toFixed(2)),
+    inViewportJumpExpandPx: Number(inViewportJumpExpandPx.toFixed(2)),
+    inViewportJumpCollapsePx: Number(inViewportJumpCollapsePx.toFixed(2)),
     scrollAnchoringAdjustmentsDelta: scrollerStats.scrollAnchoringAdjustments - adjustmentsBefore,
   };
 };
@@ -454,6 +472,8 @@ async function run() {
         assert(res.dynamicEstimatedHeight > 140, `Expected dynamicEstimatedHeight > 140, got ${res.dynamicEstimatedHeight}`);
         assert(res.scrollAnchoringAdjustmentsDelta >= 1, 'Scroll Anchoring must trigger on above-viewport resize');
         assert(res.driftPx <= 2.0, `Scroll Anchoring drift must be <= 2 px (got ${res.driftPx} px)`);
+        assert.strictEqual(res.inViewportJumpExpandPx, 0, `Tall in-viewport expand must not jump scrollTop (got ${res.inViewportJumpExpandPx} px)`);
+        assert.strictEqual(res.inViewportJumpCollapsePx, 0, `Tall in-viewport collapse must not jump scrollTop (got ${res.inViewportJumpCollapsePx} px)`);
 
         console.log('\n[PASS] P19 REAL GOOGLE CHROME CDP BENCHMARK PASSED 100%!');
     } finally {

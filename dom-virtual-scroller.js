@@ -50,6 +50,8 @@ class VirtualScroller {
         this.resizeObserver = null;
         this.observer = null;
         this.scrollHandler = null;
+        this.interactionHandler = null;
+        this._lastInteractedMes = null;
         this.prevOverflowAnchor = null;
 
         this.isTicking = false;
@@ -337,6 +339,11 @@ class VirtualScroller {
         }
         this.scrollHandler = () => this.onScroll();
         this.container.addEventListener('scroll', this.scrollHandler, { passive: true });
+        this.interactionHandler = (ev) => this._recordUserInteraction(ev);
+        if (typeof this.container.addEventListener === 'function') {
+            this.container.addEventListener('pointerdown', this.interactionHandler, { capture: true, passive: true });
+            this.container.addEventListener('click', this.interactionHandler, { capture: true, passive: true });
+        }
 
         if (typeof ResizeObserver !== 'undefined' && !this.resizeObserver) {
             this.resizeObserver = new ResizeObserver((entries) => this._onResizeEntries(entries));
@@ -427,6 +434,49 @@ class VirtualScroller {
         }
     }
 
+    _recordUserInteraction(ev) {
+        const rawTarget = ev && ev.target;
+        if (!rawTarget) return;
+        let mesNode = null;
+        if (typeof rawTarget.closest === 'function') {
+            const candidate = rawTarget.closest('.mes');
+            if (candidate && typeof candidate.getAttribute === 'function' && candidate.getAttribute('mesid') !== null) {
+                mesNode = candidate;
+            }
+        }
+        if (!mesNode) {
+            let cur = rawTarget;
+            while (cur && cur !== this.container) {
+                if (typeof cur.getAttribute === 'function' && cur.getAttribute('mesid') !== null) {
+                    mesNode = cur;
+                    break;
+                }
+                cur = cur.parentNode;
+            }
+        }
+        if (!mesNode || typeof mesNode.getAttribute !== 'function') return;
+        const mesId = parseInt(mesNode.getAttribute('mesid'), 10);
+        if (!Number.isNaN(mesId)) {
+            this._lastInteractedMes = { mesId, at: Date.now() };
+        }
+    }
+
+    _resolveMessageTop(target, mesId, itemTopById) {
+        if (target && target.parentNode === this.container && target.offsetParent && typeof target.offsetTop === 'number') {
+            if (target.offsetParent === this.container) {
+                return target.offsetTop;
+            }
+            if (
+                this.container.offsetParent &&
+                target.offsetParent === this.container.offsetParent &&
+                typeof this.container.offsetTop === 'number'
+            ) {
+                return target.offsetTop - this.container.offsetTop;
+            }
+        }
+        return itemTopById.get(mesId);
+    }
+
     _onResizeEntries(entries) {
         if (!entries || entries.length === 0 || !this.container) return;
 
@@ -440,6 +490,8 @@ class VirtualScroller {
             accTop += this.heightCache.get(id) || this.dynamicEstimatedHeight;
         }
 
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const nowTs = Date.now();
         let scrollTopDelta = 0;
         let anyChanged = false;
 
@@ -465,11 +517,21 @@ class VirtualScroller {
                 const delta = newHeight - prevHeight;
                 if (delta !== 0) {
                     anyChanged = true;
-                    const itemTop = itemTopById.get(mesId);
-                    const isAboveViewport =
-                        (itemTop !== undefined && (itemTop + prevHeight <= scrollTop + 2 || itemTop < scrollTop)) ||
-                        (this.visibleRange && mesId < this.visibleRange.start);
-                    if (!this.pendingBottomAnchor && scrollTop > 0 && isAboveViewport) {
+                    const resolvedTop = this._resolveMessageTop(target, mesId, itemTopById);
+                    const isStrictlyAboveViewport = resolvedTop !== undefined
+                        ? (resolvedTop + prevHeight) <= scrollTop + 2
+                        : Boolean(this.visibleRange && mesId < this.visibleRange.start);
+                    const targetHasFocus = Boolean(
+                        activeEl &&
+                        typeof target.contains === 'function' &&
+                        (target === activeEl || target.contains(activeEl))
+                    );
+                    const isActivelyInteracted = targetHasFocus || Boolean(
+                        this._lastInteractedMes &&
+                        this._lastInteractedMes.mesId === mesId &&
+                        (nowTs - this._lastInteractedMes.at) < 2000
+                    );
+                    if (!this.pendingBottomAnchor && scrollTop > 0 && isStrictlyAboveViewport && !isActivelyInteracted) {
                         scrollTopDelta += delta;
                     }
                 }
@@ -1165,6 +1227,12 @@ class VirtualScroller {
             this.container.removeEventListener('scroll', this.scrollHandler);
             this.scrollHandler = null;
         }
+        if (this.container && this.interactionHandler && typeof this.container.removeEventListener === 'function') {
+            this.container.removeEventListener('pointerdown', this.interactionHandler, { capture: true });
+            this.container.removeEventListener('click', this.interactionHandler, { capture: true });
+            this.interactionHandler = null;
+        }
+        this._lastInteractedMes = null;
         if (this.container && this.container.style && this.prevOverflowAnchor !== null) {
             this.container.style.overflowAnchor = this.prevOverflowAnchor;
             this.prevOverflowAnchor = null;
