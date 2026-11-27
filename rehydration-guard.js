@@ -144,6 +144,7 @@ function cleanInternalMarkers(obj) {
     if (!obj || typeof obj !== 'object') return;
     delete obj.__st_rust_stripped;
     delete obj.__st_rust_vault_ref;
+    delete obj.__st_rust_restripped_shallow;
     if (obj.chat_metadata && typeof obj.chat_metadata === 'object') {
         delete obj.chat_metadata.__st_rust_stripped;
         delete obj.chat_metadata.__st_rust_vault_ref;
@@ -816,6 +817,15 @@ class RehydrationGuard {
             }
         }
 
+        const hasRemainingSentinel =
+            dataObj.character_book === STRIPPED_SENTINEL ||
+            dataObj.extensions?.tavern_helper === STRIPPED_SENTINEL ||
+            dataObj.extensions?.regex_scripts === STRIPPED_SENTINEL;
+        if (!hasRemainingSentinel && charObj.__st_rust_restripped_shallow) {
+            charObj.shallow = false;
+            delete charObj.__st_rust_restripped_shallow;
+        }
+
         if (hydratedAny) {
             this.stats.activeCardSubtreeRehydrations++;
         }
@@ -834,6 +844,7 @@ class RehydrationGuard {
         }
         const trackedPaths = this.hydratedColdPathsByAvatar.get(avatar);
         let changed = false;
+        let strippedSubtree = false;
         if (typeof charObj.json_data === 'string' && charObj.json_data.length > 1000) {
             charObj.json_data = '';
             charObj.__st_rust_stripped = true;
@@ -847,6 +858,7 @@ class RehydrationGuard {
             ) {
                 charObj.data.character_book = STRIPPED_SENTINEL;
                 changed = true;
+                strippedSubtree = true;
             }
             if (charObj.data.extensions && typeof charObj.data.extensions === 'object') {
                 if (
@@ -856,6 +868,7 @@ class RehydrationGuard {
                 ) {
                     charObj.data.extensions.tavern_helper = STRIPPED_SENTINEL;
                     changed = true;
+                    strippedSubtree = true;
                 }
                 if (
                     trackedPaths.has('data.extensions.regex_scripts') &&
@@ -864,8 +877,13 @@ class RehydrationGuard {
                 ) {
                     charObj.data.extensions.regex_scripts = STRIPPED_SENTINEL;
                     changed = true;
+                    strippedSubtree = true;
                 }
             }
+        }
+        if (strippedSubtree && !charObj.shallow) {
+            charObj.shallow = true;
+            charObj.__st_rust_restripped_shallow = true;
         }
         return changed;
     }

@@ -1214,13 +1214,308 @@ async function runScenario4() {
     console.log('[PASS] Scenario 4: Boot race, deep subtree observer, 4-ext CHAT_CHANGED DOM queries, ensureMessageMounted & V1 local-time parity verified.');
 }
 
+async function runScenario5() {
+    console.log('--- Scenario 5: MVU v4.0.2 Hardening (reStrip shallow, APP_READY CHAT_CHANGED order, getCharacter, WI comment markers & MVH 64MiB cap) ---');
+
+    // 5a. RehydrationGuard.reStripCharacterColdFields shallow lifecycle & cleanInternalMarkers
+    {
+        const { bridge } = createZeroRomWorkerBridge();
+        const client = new VaultClient({
+            workerFactory: () => bridge,
+            storagePreference: 'memory',
+            codecPreference: 'lz4',
+            arenaMaxBytes: 32 * 1024 * 1024,
+        });
+        const guard = new RehydrationGuard({ vaultClient: client });
+        try {
+            assert.equal(await client.ensureReady(), true);
+            const rawScripts = {
+                scripts: [{ id: 'mvu_core', name: 'MVU Core', content: 'S'.repeat(640) }],
+                variables: { hp: 100 },
+            };
+            const charListRes = new Response(JSON.stringify([{
+                name: 'Hero',
+                avatar: 'Hero.png',
+                shallow: false,
+                json_data: JSON.stringify({ data: { name: 'Hero', extensions: { tavern_helper: rawScripts } } }),
+                data: {
+                    name: 'Hero',
+                    extensions: { tavern_helper: rawScripts },
+                },
+            }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+            const scrubbedRes = await client.streamResponse(charListRes, {
+                mode: 'CHAR_LIST',
+                scrubFlags: 1 | 2 | 256,
+                coldThresholdBytes: 128,
+                dedupCharSubtrees: true,
+                isFullGallery: true,
+                bootFastLz4: true,
+            });
+            const [charObj] = await scrubbedRes.json();
+            guard.registerKnownStrippedAvatars(['Hero.png'], true);
+            assert.equal(charObj.data.extensions.tavern_helper, '__ST_RUST_STRIPPED__');
+
+            charObj.shallow = false;
+            assert.equal(await guard.hydrateCharacterColdFields(charObj), true);
+            assert.deepEqual(charObj.data.extensions.tavern_helper, rawScripts);
+            assert.equal(charObj.shallow, false);
+
+            assert.equal(guard.reStripCharacterColdFields(charObj), true);
+            assert.equal(charObj.data.extensions.tavern_helper, '__ST_RUST_STRIPPED__');
+            assert.equal(charObj.shallow, true, 'reStripCharacterColdFields must set shallow=true so ST unshallowCharacter can refetch');
+            assert.equal(charObj.__st_rust_restripped_shallow, true);
+
+            assert.equal(await guard.hydrateCharacterColdFields(charObj), true);
+            assert.deepEqual(charObj.data.extensions.tavern_helper, rawScripts);
+            assert.equal(charObj.shallow, false, 'hydrateCharacterColdFields must restore shallow=false after re-strip hydration');
+            assert.equal(charObj.__st_rust_restripped_shallow, undefined);
+
+            guard.captureChat('Hero.png::t5', [
+                { user_name: 'Hero', chat_metadata: { mv: 1 } },
+                { name: 'Hero', mes: 'hi' },
+            ], { snapshotLine0: true });
+            const chatPayloadObj = {
+                ch_name: 'Hero',
+                file_name: 't5',
+                avatar_url: 'Hero.png',
+                chat: [{ user_name: 'Hero', __st_rust_stripped: true, __st_rust_restripped_shallow: true }],
+            };
+            guard.rehydrateChatPayload(chatPayloadObj);
+            assert.equal(chatPayloadObj.chat[0].__st_rust_restripped_shallow, undefined, 'cleanInternalMarkers must delete __st_rust_restripped_shallow');
+        } finally {
+            await client.shutdown();
+        }
+    }
+
+    // 5b & 5c & 5e. APP_READY CHAT_CHANGED/CHAT_LOADED ordering, TavernHelper.getCharacter hydration, and MVH 64MiB cap
+    const env = createFakeBrowserEnv();
+    env.install();
+    try {
+        const { bridge } = createZeroRomWorkerBridge();
+        globalThis.Worker = function Scenario5Worker() {
+            return bridge;
+        };
+
+        const heroScripts = { scripts: [{ id: 'hero_mvu', content: 'H'.repeat(700) }], variables: { rank: 'S' } };
+        const npcScripts = { scripts: [{ id: 'npc_mvu', content: 'N'.repeat(700) }], variables: { mood: 'happy' } };
+        const mvhMegaBlob = {
+            version: 2,
+            __mv_char_vars: { slot_1: { mvu_hp: 88 } },
+            __mv_script_vars: { 'slot_1::mvu': { turn: 5 } },
+            padding: 'M'.repeat(4 * 1024 * 1024 + 262144),
+        };
+        assert.ok(Buffer.byteLength(JSON.stringify(mvhMegaBlob), 'utf8') > 4 * 1024 * 1024);
+
+        const chars = [
+            {
+                name: 'Hero',
+                avatar: 'Hero.png',
+                shallow: false,
+                json_data: '',
+                __st_rust_stripped: true,
+                data: {
+                    name: 'Hero',
+                    character_book: '__ST_RUST_STRIPPED__',
+                    extensions: { tavern_helper: '__ST_RUST_STRIPPED__' },
+                },
+            },
+            {
+                name: 'NpcCard',
+                avatar: 'NpcCard.png',
+                shallow: false,
+                json_data: '',
+                __st_rust_stripped: true,
+                data: {
+                    name: 'NpcCard',
+                    extensions: { tavern_helper: '__ST_RUST_STRIPPED__' },
+                },
+            },
+        ];
+
+        const ev = new FaithfulEventEmitter();
+        let jsRunnerChatChangedObservedType = null;
+        let jsRunnerChatLoadedObservedType = null;
+
+        globalThis.window.fetch = async (url, init = {}) => {
+            const u = String(url);
+            if (u.includes('/api/characters/get')) {
+                const body = init.body ? JSON.parse(init.body) : {};
+                if (body.avatar_url === 'Hero.png') {
+                    return new Response(JSON.stringify({
+                        name: 'Hero',
+                        avatar: 'Hero.png',
+                        data: { name: 'Hero', character_book: { entries: {} }, extensions: { tavern_helper: heroScripts } },
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (body.avatar_url === 'NpcCard.png') {
+                    return new Response(JSON.stringify({
+                        name: 'NpcCard',
+                        avatar: 'NpcCard.png',
+                        data: { name: 'NpcCard', extensions: { tavern_helper: npcScripts } },
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+            }
+            if (u.includes('/api/chats/get')) {
+                return new Response(JSON.stringify([
+                    {
+                        user_name: 'Sensei',
+                        character_name: 'Hero',
+                        chat_metadata: {
+                            variables: { active: true },
+                            multiverse_hypervisor: mvhMegaBlob,
+                        },
+                    },
+                    { name: 'Hero', is_user: false, mes: 'Welcome back Sensei' },
+                ]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        };
+        globalThis.fetch = globalThis.window.fetch;
+
+        globalThis.window.TavernHelper = {
+            getVariables: () => ({}),
+            getAllVariables: () => ({}),
+            getCharacter: async (lookup) => {
+                const c = chars.find((item) => item.avatar === lookup || item.name === lookup);
+                return c ? structuredClone(c) : null;
+            },
+        };
+
+        globalThis.SillyTavern = {
+            getContext: () => ({
+                characters: chars,
+                groups: [],
+                characterId: 0,
+                groupId: null,
+                chatId: 's5_mvu_chat',
+                chat: [{ name: 'Hero', is_user: false, mes: 'hello' }],
+                chatMetadata: {},
+                eventSource: ev,
+                eventTypes: {
+                    APP_READY: 'app_ready',
+                    CHAT_CHANGED: 'chat_id_changed',
+                    CHAT_LOADED: 'chatLoaded',
+                    WORLDINFO_ENTRIES_LOADED: 'worldinfo_entries_loaded',
+                    WORLDINFO_FORCE_ACTIVATE: 'worldinfo_force_activate',
+                    WORLDINFO_SCAN_DONE: 'worldinfo_scan_done',
+                    GENERATION_STARTED: 'generation_started',
+                    GENERATION_ENDED: 'generation_ended',
+                    GENERATION_STOPPED: 'generation_stopped',
+                    GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
+                    CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
+                    CHARACTER_EDITOR_OPENED: 'character_editor_opened',
+                },
+                getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+            }),
+        };
+
+        const indexMod = await import(toUrl(path.join(__dirname, 'index.js'), `p26_s5=${Date.now()}`));
+        indexMod.rehydrationGuard.registerKnownStrippedAvatars(['Hero.png', 'NpcCard.png'], false);
+        await indexMod.initExtension();
+
+        // Simulate JS-Slash-Runner registering makeFirst(CHAT_CHANGED/CHAT_LOADED) AFTER ST-Rust
+        ev.makeFirst('chat_id_changed', () => {
+            jsRunnerChatChangedObservedType = typeof chars[0].data.extensions.tavern_helper;
+        });
+        ev.makeFirst('chatLoaded', () => {
+            jsRunnerChatLoadedObservedType = typeof chars[0].data.extensions.tavern_helper;
+        });
+
+        await ev.emit('app_ready');
+        await ev.emit('chat_id_changed', 's5_mvu_chat');
+        assert.equal(jsRunnerChatChangedObservedType, 'object', 'APP_READY must re-promote ST-Rust CHAT_CHANGED hydrate handler ahead of JS-Slash-Runner');
+
+        chars[0].data.extensions.tavern_helper = '__ST_RUST_STRIPPED__';
+        await ev.emit('chatLoaded', { detail: { id: 0, character: chars[0] } });
+        assert.equal(jsRunnerChatLoadedObservedType, 'object', 'APP_READY must re-promote ST-Rust CHAT_LOADED hydrate handler ahead of JS-Slash-Runner');
+        assert.deepEqual(chars[0].data.extensions.tavern_helper, heroScripts);
+
+        // 5c. TavernHelper.getCharacter hydrates stripped card with keepOthers=true
+        const npcResult = await globalThis.window.TavernHelper.getCharacter('NpcCard.png');
+        assert.deepEqual(npcResult.data.extensions.tavern_helper, npcScripts, 'TavernHelper.getCharacter must hydrate stripped tavern_helper');
+        assert.deepEqual(chars[0].data.extensions.tavern_helper, heroScripts, 'getCharacter must keep active character hydrated (keepOthers=true)');
+
+        // 5e. processLoadedChatResponse inline hydration cap with/without window.MultiverseHypervisor
+        delete globalThis.window.MultiverseHypervisor;
+        const chatOffRes = await globalThis.window.fetch('/api/chats/get', {
+            method: 'POST',
+            body: JSON.stringify({ ch_name: 'Hero', file_name: 'chat_off', avatar_url: 'Hero.png' }),
+        });
+        const [offLine0] = await chatOffRes.json();
+        assert.ok(extractVaultRefHex(offLine0.chat_metadata.multiverse_hypervisor), 'Without MVH active, >4MiB multiverse_hypervisor stays cold-vaulted');
+
+        globalThis.window.MultiverseHypervisor = { version: '1.0.0' };
+        const chatOnRes = await globalThis.window.fetch('/api/chats/get', {
+            method: 'POST',
+            body: JSON.stringify({ ch_name: 'Hero', file_name: 'chat_on', avatar_url: 'Hero.png' }),
+        });
+        const [onLine0] = await chatOnRes.json();
+        assert.equal(extractVaultRefHex(onLine0.chat_metadata.multiverse_hypervisor), null, 'With MVH active, >4MiB multiverse_hypervisor must hydrate inline (64MiB cap)');
+        assert.deepEqual(onLine0.chat_metadata.multiverse_hypervisor.__mv_char_vars, { slot_1: { mvu_hp: 88 } });
+
+        await indexMod.vaultClient.shutdown();
+    } finally {
+        env.restore();
+    }
+
+    // 5d. WorldbookFastScanner preserves ST-Prompt-template / MVU comment-marked special entries
+    {
+        const scanner = new WorldbookFastScanner();
+        const specialComments = [
+            '[InitialVariables] MVU Init',
+            '[InitVar] Base Stats',
+            '@INJECT Global Rule',
+            '[GENERATE:BEFORE] Pre-hook',
+            '[RENDER:AFTER] View fix',
+            '[Preprocessing] Dynamic keys',
+            'Inline <%getvar%> comment',
+        ];
+        const globalLore = specialComments.map((comment, idx) => ({
+            uid: idx + 1,
+            world: 'SpecialCommentBook',
+            comment,
+            key: [`never_matched_keyword_${idx}`],
+            content: '{"hp":100}',
+            constant: false,
+            disable: false,
+        }));
+        const normalUnmatched = {
+            uid: 99,
+            world: 'SpecialCommentBook',
+            comment: 'Ordinary lore entry',
+            key: ['never_matched_keyword_99'],
+            content: 'Unused lore text',
+            constant: false,
+            disable: false,
+        };
+        globalLore.push(normalUnmatched);
+
+        const payload = { globalLore, characterLore: [], chatLore: [], personaLore: [] };
+        scanner.warmFromLoadedEvent(payload, { scanDepth: 2 });
+        const preRes = scanner.prefilterLoadedEntries(payload, {
+            messages: [{ name: 'Sensei', is_user: true, mes: 'hello' }],
+            scanDepth: 2,
+        });
+        assert.equal(preRes.bypassed, false);
+
+        for (let idx = 0; idx < specialComments.length; idx++) {
+            assert.notEqual(payload.globalLore[idx].disable, true, `Special comment "${specialComments[idx]}" must NOT be disabled`);
+        }
+        assert.equal(payload.globalLore[specialComments.length].disable, true, 'Ordinary unmatched entry must still be disabled');
+    }
+
+    console.log('[PASS] Scenario 5: MVU v4.0.2 hardening (reStrip shallow, APP_READY CHAT_CHANGED order, getCharacter, WI comments & MVH 64MiB) verified.');
+}
+
 async function main() {
     console.log('=== PHASE P26: v4.0.1 ZERO-MOCK MULTI-TURN ECOSYSTEM COMPATIBILITY SUITE ===\n');
     await runScenario1();
     await runScenario2();
     await runScenario3();
     await runScenario4();
-    console.log('\nALL 4 P26 v4.0.1 ECOSYSTEM COMPATIBILITY SCENARIOS PASSED 100%!');
+    await runScenario5();
+    console.log('\nALL 5 P26 ECOSYSTEM COMPATIBILITY SCENARIOS PASSED 100%!');
 }
 
 main().catch((err) => {

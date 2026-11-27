@@ -848,6 +848,7 @@ async function processLoadedChatResponse(response, chatKey, { allowPrune = true 
         try {
             const workerReady = await vaultClient.ensureReady();
             if (workerReady) {
+                const isMvhActive = typeof window !== 'undefined' && Boolean(window.MultiverseHypervisor);
                 const streamed = await vaultClient.streamResponse(
                     response,
                     {
@@ -856,7 +857,7 @@ async function processLoadedChatResponse(response, chatKey, { allowPrune = true 
                         keepLastMessages: 15,
                         expectedTotalMessages: 0,
                         chatKey,
-                        hydrateLine0MaxBytes: 4 * 1024 * 1024,
+                        hydrateLine0MaxBytes: isMvhActive ? 64 * 1024 * 1024 : 4 * 1024 * 1024,
                     },
                     (stats) => {
                         totalInterceptedChats++;
@@ -1856,6 +1857,52 @@ function installExtensionReadHooks() {
             wrappedGetAllVariables.__stRustReadGuarded = true;
             target.obj[target.key] = wrappedGetAllVariables;
         }
+
+        const getCharTargets = [
+            typeof th.getCharacter === 'function' ? { obj: th, key: 'getCharacter' } : null,
+            bindHost && typeof bindHost._getCharacter === 'function' ? { obj: bindHost, key: '_getCharacter' } : null,
+            bindHost && typeof bindHost.getCharacter === 'function' ? { obj: bindHost, key: 'getCharacter' } : null,
+        ].filter(Boolean);
+
+        for (const target of getCharTargets) {
+            const orig = target.obj[target.key];
+            if (!orig || orig.__stRustReadGuarded) continue;
+
+            const wrappedGetCharacter = async function stRustGuardedGetCharacter(nameOrId = 'current') {
+                try {
+                    const chars = getActiveCharactersArray();
+                    const ctx = getActiveStContext();
+                    if (Array.isArray(chars) && chars.length > 0) {
+                        let targetChar = null;
+                        if (nameOrId === 'current' || nameOrId === undefined || nameOrId === null) {
+                            const cid = ctx && ctx.characterId !== undefined && ctx.characterId !== null && ctx.characterId !== ''
+                                ? Number(ctx.characterId)
+                                : -1;
+                            if (Number.isInteger(cid) && cid >= 0 && cid < chars.length) {
+                                targetChar = chars[cid];
+                            }
+                        } else if (typeof nameOrId === 'number' || /^\d+$/.test(String(nameOrId).trim())) {
+                            const cid = Number(nameOrId);
+                            if (Number.isInteger(cid) && cid >= 0 && cid < chars.length) {
+                                targetChar = chars[cid];
+                            }
+                        } else {
+                            const lookup = String(nameOrId);
+                            targetChar = chars.find(c => c && (c.avatar === lookup || c.name === lookup)) || null;
+                        }
+                        if (targetChar && hasStrippedColdSubtrees(targetChar)) {
+                            const av = rehydrationGuard.getCharacterKey(targetChar);
+                            if (av) {
+                                await ensureActiveCharacterHydrated(av, { keepOthers: true }).catch(() => false);
+                            }
+                        }
+                    }
+                } catch (_) {}
+                return orig.apply(this, arguments);
+            };
+            wrappedGetCharacter.__stRustReadGuarded = true;
+            target.obj[target.key] = wrappedGetCharacter;
+        }
     }
 }
 
@@ -2357,7 +2404,7 @@ function installEventSourceHooks(explicitEv = null) {
             }
         };
 
-        subscribeFirst(chatChangedEvent, async () => {
+        const chatChangedHydrateHandler = async () => {
             clearGenerationWindow({ clearExternal: true });
             installExtensionReadHooks();
             const activeCtx = getActiveStContext();
@@ -2369,11 +2416,12 @@ function installEventSourceHooks(explicitEv = null) {
             ]);
             pruneCharactersInMemory();
             updateTelemetryUI();
-        });
+        };
+        subscribeFirst(chatChangedEvent, chatChangedHydrateHandler);
 
         subscribeLast(chatChangedEvent, schedulePostChatScrollerSync);
 
-        subscribeFirst(chatLoadedEvent, async () => {
+        const chatLoadedHydrateHandler = async () => {
             installExtensionReadHooks();
             const activeCtx = getActiveStContext();
             const { chatKey, activeAvatar } = resolveActiveChatKeyAndAvatar(activeCtx);
@@ -2384,7 +2432,8 @@ function installEventSourceHooks(explicitEv = null) {
             ]);
             pruneCharactersInMemory();
             updateTelemetryUI();
-        });
+        };
+        subscribeFirst(chatLoadedEvent, chatLoadedHydrateHandler);
 
         subscribeLast(chatLoadedEvent, schedulePostChatScrollerSync);
 
@@ -2408,6 +2457,8 @@ function installEventSourceHooks(explicitEv = null) {
             ensureStModulesLoaded().catch(() => {});
             if (typeof ev.makeFirst === 'function') {
                 ev.makeFirst(wiLoadedEvent, wiHydrateHandler);
+                ev.makeFirst(chatChangedEvent, chatChangedHydrateHandler);
+                ev.makeFirst(chatLoadedEvent, chatLoadedHydrateHandler);
             }
             if (typeof ev.makeLast === 'function') {
                 ev.makeLast(wiLoadedEvent, wiPrefilterHandler);

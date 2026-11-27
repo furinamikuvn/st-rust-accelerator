@@ -410,6 +410,18 @@ export function parseDecorators(content) {
 
 function hasUnhandledExtendedOrTemplateSyntax(entry, decorators) {
     if (!entry) return false;
+    const comment = typeof entry.comment === 'string' ? entry.comment : '';
+    if (
+        comment.includes('[InitialVariables]') ||
+        comment.includes('[InitVar]') ||
+        comment.includes('@INJECT') ||
+        comment.includes('[GENERATE:') ||
+        comment.includes('[RENDER:') ||
+        comment.includes('[Preprocessing]') ||
+        comment.includes('<%')
+    ) {
+        return true;
+    }
     const content = typeof entry.content === 'string' ? entry.content : '';
     if (content.includes('<%')) return true;
 
