@@ -339,6 +339,29 @@ const STORAGE_STRIPPED_BYTES = 'st_rust_total_stripped_bytes';
 const STORAGE_INTERCEPTED_CARDS = 'st_rust_total_cards';
 const STORAGE_INTERCEPTED_CHATS = 'st_rust_total_chats';
 const STORAGE_VAULT_CODEC = 'st_rust_vault_codec';
+const STORAGE_DOM_VIRTUAL_MODE = 'st_rust_dom_virtual_mode';
+
+function loadSavedDomVirtualMode() {
+    try {
+        if (typeof localStorage !== 'undefined') {
+            const v = localStorage.getItem(STORAGE_DOM_VIRTUAL_MODE);
+            if (v === 'content-visibility' || v === 'detach') return v;
+        }
+    } catch (_) {}
+    return 'detach';
+}
+
+function saveDomVirtualMode(mode) {
+    const normalized = mode === 'content-visibility' ? 'content-visibility' : 'detach';
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(STORAGE_DOM_VIRTUAL_MODE, normalized);
+        }
+    } catch (_) {}
+    return normalized;
+}
+
+let domVirtualMode = loadSavedDomVirtualMode();
 
 function loadSavedCodecPreference() {
     try {
@@ -366,6 +389,7 @@ function loadTelemetryStorage() {
         const savedCodec = loadSavedCodecPreference();
         vaultClient.codecPreference = savedCodec;
         vaultClient.lastStats.codecPreference = savedCodec;
+        domVirtualMode = loadSavedDomVirtualMode();
         if (typeof sessionStorage !== 'undefined') {
             const b = sessionStorage.getItem(STORAGE_STRIPPED_BYTES);
             const c = sessionStorage.getItem(STORAGE_INTERCEPTED_CARDS);
@@ -1162,6 +1186,13 @@ function installSettingsDrawer() {
                     <input type="checkbox" id="st-rust-toggle-scroller" ${isScrollerEnabled ? 'checked' : ''}>
                     <span><b>2. ResizeObserver Virtual Scroller</b> <small style="opacity: 0.8;">(18 tin + Anchoring)</small></span>
                 </label>
+                <label style="display: flex; align-items: center; gap: 4px; font-size: 0.85em;" title="Chế độ ảo hóa DOM: Detach (mặc định, giữ 18 tin trong DOM) hoặc Content-Vis (giữ nguyên DOM cho extension khác)">
+                    <span>Mode:</span>
+                    <select id="st-rust-virtual-mode-select" style="padding: 2px 6px; border-radius: 4px; background: rgba(15,23,42,0.85); color: inherit; border: 1px solid rgba(148,163,184,0.35);">
+                        <option value="detach" ${domVirtualMode === 'detach' ? 'selected' : ''}>Detach</option>
+                        <option value="content-visibility" ${domVirtualMode === 'content-visibility' ? 'selected' : ''}>Content-Vis</option>
+                    </select>
+                </label>
             </div>
 
             <div class="st-rust-v3-toggle-row">
@@ -1251,6 +1282,16 @@ function installSettingsDrawer() {
         debugLog(`Virtual Scroller toggled: ${isScrollerEnabled}`);
         updateTelemetryUI();
     });
+
+    const selectVirtualMode = drawer.querySelector('#st-rust-virtual-mode-select');
+    if (selectVirtualMode) {
+        selectVirtualMode.addEventListener('change', (e) => {
+            domVirtualMode = saveDomVirtualMode(e.target.value);
+            if (scrollerInstance) scrollerInstance.setDomVirtualMode(domVirtualMode);
+            debugLog(`Virtual Scroller mode changed: ${domVirtualMode}`);
+            updateTelemetryUI();
+        });
+    }
 
     const chkInterceptor = drawer.querySelector('#st-rust-toggle-interceptor');
     chkInterceptor.addEventListener('change', (e) => {
@@ -1417,6 +1458,10 @@ function updateTelemetryUI() {
 
     if (inputPoolSlots && poolStats && document.activeElement !== inputPoolSlots) {
         inputPoolSlots.value = String(poolStats.maxActiveSlots);
+    }
+    const selectVirtualMode = document.getElementById('st-rust-virtual-mode-select');
+    if (selectVirtualMode && document.activeElement !== selectVirtualMode) {
+        selectVirtualMode.value = domVirtualMode;
     }
 
     if (elDom) {
@@ -2202,6 +2247,7 @@ function installEventSourceHooks(explicitEv = null) {
 
         // Listener 1 (makeFirst): Hydrate character_book BEFORE all downstream listeners (D23).
         const wiHydrateHandler = async () => {
+            installExtensionReadHooks();
             await ensureCurrentSelectionHydrated();
         };
 
@@ -2254,6 +2300,7 @@ function installEventSourceHooks(explicitEv = null) {
         });
 
         subscribeFirst(generationStartedEvent, async (type, options, dryRun) => {
+            installExtensionReadHooks();
             if (dryRun === true) {
                 clearGenerationWindow({ clearExternal: false });
             } else {
@@ -2282,11 +2329,31 @@ function installEventSourceHooks(explicitEv = null) {
             const latestCtx = getActiveStContext();
             const autoScroll = !(latestCtx && latestCtx.powerUserSettings && latestCtx.powerUserSettings.auto_scroll_chat_to_bottom === false);
             if (scrollerInstance) {
+                if (typeof scrollerInstance.finishChatLoad === 'function') {
+                    scrollerInstance.finishChatLoad({ triggerUpdate: false });
+                }
                 scrollerInstance.update();
                 scrollerInstance.syncScrollToBottomIfPending({ autoScroll });
             }
             if (iframePoolInstance && iframePoolInstance.isEnabled) {
                 iframePoolInstance.reconcilePool();
+            }
+        };
+
+        let postChatScrollerScheduled = false;
+        const schedulePostChatScrollerSync = () => {
+            if (postChatScrollerScheduled) return;
+            postChatScrollerScheduled = true;
+            const run = () => {
+                postChatScrollerScheduled = false;
+                syncScrollerAfterChatEvent();
+            };
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(run);
+            } else if (typeof queueMicrotask === 'function') {
+                queueMicrotask(run);
+            } else {
+                Promise.resolve().then(run);
             }
         };
 
@@ -2300,10 +2367,11 @@ function installEventSourceHooks(explicitEv = null) {
                 ensureCurrentSelectionHydrated(),
                 warmActiveChatColdReads().catch(() => false),
             ]);
-            syncScrollerAfterChatEvent();
             pruneCharactersInMemory();
             updateTelemetryUI();
         });
+
+        subscribeLast(chatChangedEvent, schedulePostChatScrollerSync);
 
         subscribeFirst(chatLoadedEvent, async () => {
             installExtensionReadHooks();
@@ -2314,10 +2382,11 @@ function installEventSourceHooks(explicitEv = null) {
                 ensureCurrentSelectionHydrated(),
                 warmActiveChatColdReads().catch(() => false),
             ]);
-            syncScrollerAfterChatEvent();
             pruneCharactersInMemory();
             updateTelemetryUI();
         });
+
+        subscribeLast(chatLoadedEvent, schedulePostChatScrollerSync);
 
         subscribeFirst(charEditorEvent, async (chid) => {
             const chars = getActiveCharactersArray();
@@ -2342,6 +2411,8 @@ function installEventSourceHooks(explicitEv = null) {
             }
             if (typeof ev.makeLast === 'function') {
                 ev.makeLast(wiLoadedEvent, wiPrefilterHandler);
+                ev.makeLast(chatChangedEvent, schedulePostChatScrollerSync);
+                ev.makeLast(chatLoadedEvent, schedulePostChatScrollerSync);
             }
             installExtensionReadHooks();
             tokenCacheGuard.installJQueryHook();
@@ -2377,16 +2448,21 @@ async function initExtension() {
     initExtensionPromise = (async () => {
         debugLog('Initializing ST-Rust-Accelerator Suite...');
 
-        // Ensure network & jQuery tokenizer hooks are active synchronously prior to awaiting WASM init.
+        // Ensure network, tokenizer, EventSource & TavernHelper read hooks are active synchronously
+        // BEFORE awaiting WASM Worker boot so early APP_READY / CHAT_CHANGED / WI events never race ([P1-3]).
         initNetworkInterceptor();
         tokenCacheGuard.installJQueryHook();
         loadTelemetryStorage();
+        installExtensionReadHooks();
+        installEventSourceHooks();
 
         // Single WASM instance lives inside the Dedicated Worker only (zero duplicate Main-Thread WASM).
         if (vaultClient.isSupported()) {
             await vaultClient.start();
         }
 
+        // Re-assert EventSource & read hooks idempotently in case ST context/TavernHelper loaded during await.
+        installExtensionReadHooks();
         installEventSourceHooks();
 
         if (typeof document !== 'undefined') {
@@ -2401,6 +2477,7 @@ async function initExtension() {
             scrollerInstance = new VirtualScroller('#chat', {
                 maxVisibleItems: 18,
                 estimatedItemHeight: 120,
+                domVirtualMode,
                 unifiedObserver: unifiedObserverInstance,
                 onChatCleared: () => {
                     if (iframePoolInstance) iframePoolInstance.clearSnapshots();
@@ -2523,6 +2600,13 @@ async function initExtension() {
                     updateTelemetryUI();
                     return next;
                 },
+                setDomVirtualMode: (mode) => {
+                    domVirtualMode = saveDomVirtualMode(mode);
+                    if (scrollerInstance) scrollerInstance.setDomVirtualMode(domVirtualMode);
+                    updateTelemetryUI();
+                    return domVirtualMode;
+                },
+                ensureMessageMounted: (mesId) => (scrollerInstance ? scrollerInstance.ensureMessageMounted(mesId) : null),
                 checkServer: checkServerStatus,
                 probeDualGearStatus,
                 getDualGearState,
@@ -2532,6 +2616,7 @@ async function initExtension() {
                     mainThreadWasmLoaded: false,
                     dualGear: getDualGearState(),
                     isScrollerEnabled,
+                    domVirtualMode,
                     isInterceptorEnabled,
                     isAssetHoisterEnabled,
                     isCompositorGuardEnabled,

@@ -31,6 +31,7 @@ class VirtualScroller {
         this.bufferRatio = options.bufferRatio || 1.2;
         this.estimatedItemHeight = options.estimatedItemHeight || 120;
         this.dynamicEstimatedHeight = this.estimatedItemHeight;
+        this.domVirtualMode = options.domVirtualMode === 'content-visibility' ? 'content-visibility' : 'detach';
         this.unifiedObserver = options.unifiedObserver || null;
         this.unifiedUnsubscribe = null;
 
@@ -39,6 +40,7 @@ class VirtualScroller {
         this.measuredHeightCount = 0;
         this.messageNodes = new Map();
         this.detachedNodes = new Set();
+        this.detachedSides = new Map();
         this.observedMesNodes = new WeakSet();
         this.totalMessages = 0;
 
@@ -54,6 +56,8 @@ class VirtualScroller {
         this.isEnabled = true;
         this.isInternalMutation = false;
         this.pendingBottomAnchor = false;
+        this.deferDetachUntilChatReady = false;
+        this._deferDetachTimer = null;
         this.lastScrollTop = 0;
         this.visibleRange = { start: 0, end: 0 };
         this.protectedIframeCount = 0;
@@ -164,11 +168,44 @@ class VirtualScroller {
 
     /**
      * Marks the start of a new chat load so initial DOM insertion anchors to the bottom
-     * until SillyTavern's `scrollChatToBottom` or user scroll updates `scrollTop`.
+     * and defers offscreen detachment until post-`CHAT_CHANGED` sync (`rAF`) completes,
+     * allowing third-party extensions to inspect all `.mes` nodes during `CHAT_CHANGED`.
      */
     beginChatLoad() {
         this.pendingBottomAnchor = true;
+        this.deferDetachUntilChatReady = true;
         this.lastScrollTop = 0;
+        if (this._deferDetachTimer !== null) {
+            clearTimeout(this._deferDetachTimer);
+            this._deferDetachTimer = null;
+        }
+        this._deferDetachTimer = setTimeout(() => {
+            this._deferDetachTimer = null;
+            if (this.deferDetachUntilChatReady) {
+                this.finishChatLoad({ triggerUpdate: true });
+            }
+        }, 5000);
+        if (this._deferDetachTimer && typeof this._deferDetachTimer.unref === 'function') {
+            this._deferDetachTimer.unref();
+        }
+    }
+
+    /**
+     * Releases the post-`CHAT_CHANGED` detach deferral once third-party `CHAT_CHANGED` listeners finish.
+     *
+     * @param {Object} [options={}]
+     * @param {boolean} [options.triggerUpdate=false]
+     */
+    finishChatLoad({ triggerUpdate = false } = {}) {
+        if (this._deferDetachTimer !== null) {
+            clearTimeout(this._deferDetachTimer);
+            this._deferDetachTimer = null;
+        }
+        const wasDeferred = this.deferDetachUntilChatReady;
+        this.deferDetachUntilChatReady = false;
+        if (triggerUpdate && wasDeferred && this.isEnabled && this.container) {
+            this.update();
+        }
     }
 
     /**
@@ -244,6 +281,7 @@ class VirtualScroller {
 
         for (const node of this.messageNodes.values()) {
             this._unobserveMessageResize(node);
+            this._clearContentVisibility(node);
         }
         this.messageNodes.clear();
         this.heightCache.clear();
@@ -251,6 +289,7 @@ class VirtualScroller {
         this.measuredHeightCount = 0;
         this.dynamicEstimatedHeight = this.estimatedItemHeight;
         this.detachedNodes.clear();
+        this.detachedSides.clear();
         this.protectedIframeCount = 0;
         if (this.spacerTop) this.spacerTop.style.height = '0px';
         if (this.spacerBottom) this.spacerBottom.style.height = '0px';
@@ -745,15 +784,19 @@ class VirtualScroller {
             }
         }
 
+        const useContentVisibility = this.domVirtualMode === 'content-visibility';
+        const deferDetachDuringLoad = this.deferDetachUntilChatReady && !useContentVisibility;
         let topSpacerHeight = 0;
         let bottomSpacerHeight = 0;
-        for (let i = 0; i < totalCount; i++) {
-            const node = this.messageNodes.get(sortedMesIds[i]);
-            if (!node) continue;
-            const isVisible = (i >= startIndex && i <= endIndex);
-            if (!isVisible && !this.containsActiveIframe(node)) {
-                if (i < startIndex) topSpacerHeight += heights[i] || this.dynamicEstimatedHeight;
-                else if (i > endIndex) bottomSpacerHeight += heights[i] || this.dynamicEstimatedHeight;
+        if (!useContentVisibility && !deferDetachDuringLoad) {
+            for (let i = 0; i < totalCount; i++) {
+                const node = this.messageNodes.get(sortedMesIds[i]);
+                if (!node) continue;
+                const isVisible = (i >= startIndex && i <= endIndex);
+                if (!isVisible && !this.containsActiveIframe(node)) {
+                    if (i < startIndex) topSpacerHeight += heights[i] || this.dynamicEstimatedHeight;
+                    else if (i > endIndex) bottomSpacerHeight += heights[i] || this.dynamicEstimatedHeight;
+                }
             }
         }
 
@@ -779,36 +822,58 @@ class VirtualScroller {
                 const isVisible = (i >= startIndex && i <= endIndex);
                 const isInDom = node.parentNode === this.container;
 
-                if (isVisible && !isInDom) {
-                    this.detachedNodes.delete(node);
-                    if (typeof node.removeAttribute === 'function') {
-                        node.removeAttribute('data-st-virtual-detached');
+                if (isVisible || deferDetachDuringLoad) {
+                    this._clearContentVisibility(node);
+                    this.detachedSides.delete(node);
+                    if (!isInDom) {
+                        this.detachedNodes.delete(node);
+                        if (typeof node.removeAttribute === 'function') {
+                            node.removeAttribute('data-st-virtual-detached');
+                        }
+                        this.container.insertBefore(node, nextMountedRef);
                     }
-                    this.container.insertBefore(node, nextMountedRef);
+                    if (!isVisible && this.containsActiveIframe(node)) {
+                        protectedIframes++;
+                    }
                     nextMountedRef = node;
-                } else if (!isVisible && isInDom) {
+                } else if (useContentVisibility) {
+                    this.detachedSides.delete(node);
+                    if (!isInDom) {
+                        this.detachedNodes.delete(node);
+                        if (typeof node.removeAttribute === 'function') {
+                            node.removeAttribute('data-st-virtual-detached');
+                        }
+                        this.container.insertBefore(node, nextMountedRef);
+                    }
+                    if (this.containsActiveIframe(node)) {
+                        protectedIframes++;
+                        this._clearContentVisibility(node);
+                    } else {
+                        this._applyContentVisibility(node, mesId);
+                    }
+                    nextMountedRef = node;
+                } else if (isInDom) {
                     if (this.containsActiveIframe(node)) {
                         // Never .remove() live <iframe> hosts — preserve JS browsing context until Pool handles them.
                         protectedIframes++;
+                        this.detachedSides.delete(node);
                         nextMountedRef = node;
                     } else {
                         this.detachedNodes.add(node);
+                        this.detachedSides.set(node, i < startIndex ? 'top' : 'bottom');
                         if (typeof node.setAttribute === 'function') {
                             node.setAttribute('data-st-virtual-detached', '1');
                         }
                         node.remove();
                     }
-                } else if (isInDom) {
-                    nextMountedRef = node;
                 }
             }
         });
 
         this.protectedIframeCount = protectedIframes;
-        this.visibleRange = {
-            start: sortedMesIds[startIndex],
-            end: sortedMesIds[endIndex],
-        };
+        this.visibleRange = deferDetachDuringLoad
+            ? { start: sortedMesIds[0], end: sortedMesIds[totalCount - 1] }
+            : { start: sortedMesIds[startIndex], end: sortedMesIds[endIndex] };
     }
 
     /**
@@ -838,6 +903,189 @@ class VirtualScroller {
         }
     }
 
+    _applyContentVisibility(node, mesId) {
+        if (!node || !node.style) return;
+        const estHeight = Math.max(40, Math.round(this.heightCache.get(mesId) || this.dynamicEstimatedHeight || 120));
+        const nextIntrinsic = `auto ${estHeight}px`;
+        if (node.style.contentVisibility !== 'auto') {
+            node.style.contentVisibility = 'auto';
+        }
+        if (node.style.containIntrinsicSize !== nextIntrinsic) {
+            node.style.containIntrinsicSize = nextIntrinsic;
+        }
+        if (typeof node.setAttribute === 'function' && (!node.hasAttribute || !node.hasAttribute('data-st-virtual-cv'))) {
+            node.setAttribute('data-st-virtual-cv', '1');
+        }
+    }
+
+    _clearContentVisibility(node) {
+        if (!node) return;
+        const hadCv = typeof node.hasAttribute === 'function' && node.hasAttribute('data-st-virtual-cv');
+        if (hadCv && node.style) {
+            node.style.contentVisibility = '';
+            node.style.containIntrinsicSize = '';
+        }
+        if (typeof node.removeAttribute === 'function') {
+            node.removeAttribute('data-st-virtual-cv');
+        }
+    }
+
+    setDomVirtualMode(mode) {
+        const next = mode === 'content-visibility' ? 'content-visibility' : 'detach';
+        if (this.domVirtualMode === next) return this.domVirtualMode;
+        this.domVirtualMode = next;
+        if (this.container) {
+            if (next === 'content-visibility' && this.detachedNodes.size > 0) {
+                this._restoreDetachedNodesToDom();
+            } else if (next === 'detach') {
+                this._runInternalMutation(() => {
+                    for (const node of this.messageNodes.values()) {
+                        this._clearContentVisibility(node);
+                    }
+                });
+            }
+            if (this.isEnabled) {
+                this.update();
+            }
+        }
+        return this.domVirtualMode;
+    }
+
+    _dispatchMesReattached(node, mesId) {
+        const detail = { mesId, element: node };
+        const evt = typeof CustomEvent === 'function'
+            ? new CustomEvent('st-rust:mes-reattached', { detail, bubbles: true })
+            : { type: 'st-rust:mes-reattached', detail, bubbles: true, target: node };
+
+        let bubbledToContainer = false;
+        let bubbledToDoc = false;
+        const containerProbe = this.container && typeof this.container.addEventListener === 'function'
+            ? () => { bubbledToContainer = true; }
+            : null;
+        const docProbe = typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+            ? () => { bubbledToDoc = true; }
+            : null;
+
+        if (containerProbe) {
+            try { this.container.addEventListener('st-rust:mes-reattached', containerProbe); } catch (_) {}
+        }
+        if (docProbe) {
+            try { document.addEventListener('st-rust:mes-reattached', docProbe); } catch (_) {}
+        }
+        try {
+            if (typeof node.dispatchEvent === 'function') {
+                try { node.dispatchEvent(evt); } catch (_) {}
+            }
+        } finally {
+            if (containerProbe && typeof this.container.removeEventListener === 'function') {
+                try { this.container.removeEventListener('st-rust:mes-reattached', containerProbe); } catch (_) {}
+            }
+            if (docProbe && typeof document.removeEventListener === 'function') {
+                try { document.removeEventListener('st-rust:mes-reattached', docProbe); } catch (_) {}
+            }
+        }
+
+        if (!bubbledToContainer && this.container && typeof this.container.dispatchEvent === 'function') {
+            try {
+                this.container.dispatchEvent(
+                    typeof CustomEvent === 'function'
+                        ? new CustomEvent('st-rust:mes-reattached', { detail, bubbles: false })
+                        : { type: 'st-rust:mes-reattached', detail, bubbles: false, target: node }
+                );
+            } catch (_) {}
+        }
+        if (!bubbledToDoc && typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
+            try {
+                document.dispatchEvent(
+                    typeof CustomEvent === 'function'
+                        ? new CustomEvent('st-rust:mes-reattached', { detail, bubbles: false })
+                        : { type: 'st-rust:mes-reattached', detail, bubbles: false, target: node }
+                );
+            } catch (_) {}
+        }
+    }
+
+    /**
+     * Immediately re-attaches a detached `.mes` node for `mesId` in ascending `mesid` order
+     * (e.g., if an external extension or scroll-to-message queries an old message),
+     * updates accounting cleanly, and dispatches `CustomEvent('st-rust:mes-reattached', { detail: { mesId, element } })`.
+     *
+     * @param {number|string} mesId
+     * @returns {Element|null}
+     */
+    ensureMessageMounted(mesId) {
+        if (!this.container) return null;
+        const id = parseInt(mesId, 10);
+        if (Number.isNaN(id)) return null;
+
+        let node = this.messageNodes.get(id) || null;
+        if (!node && typeof this.container.querySelector === 'function') {
+            node = this.container.querySelector(`.mes[mesid="${id}"]`);
+        }
+        if (!node) return null;
+
+        const wasDetached = this.detachedNodes.has(node) || node.parentNode !== this.container;
+        if (!wasDetached) {
+            this._clearContentVisibility(node);
+            return node;
+        }
+
+        this._ensureSpacers();
+        const mountedMes = Array.from(this.container.querySelectorAll('.mes'));
+        let refNode = this.spacerBottom && this.spacerBottom.parentNode === this.container
+            ? this.spacerBottom
+            : null;
+        for (let i = 0; i < mountedMes.length; i++) {
+            const m = mountedMes[i];
+            const raw = m && typeof m.getAttribute === 'function' ? m.getAttribute('mesid') : null;
+            const mId = raw !== null ? parseInt(raw, 10) : NaN;
+            if (!Number.isNaN(mId) && mId > id) {
+                refNode = m;
+                break;
+            }
+        }
+
+        const detachedSide = this.detachedSides.get(node) || null;
+        this._runInternalMutation(() => {
+            this.detachedNodes.delete(node);
+            this.detachedSides.delete(node);
+            if (typeof node.removeAttribute === 'function') {
+                node.removeAttribute('data-st-virtual-detached');
+            }
+            this._clearContentVisibility(node);
+            this.container.insertBefore(node, refNode);
+        });
+
+        if (this.resizeObserver) {
+            this._observeMessageResize(node);
+        }
+
+        const estH = this.heightCache.get(id) || this.dynamicEstimatedHeight || 120;
+        const isTopSide = detachedSide === 'top' || (!detachedSide && this.visibleRange && id < this.visibleRange.start);
+        const isBottomSide = detachedSide === 'bottom' || (!detachedSide && this.visibleRange && id > this.visibleRange.end);
+        if (isTopSide) {
+            if (this.spacerTop && this.spacerTop.style) {
+                const curTop = parseFloat(this.spacerTop.style.height) || 0;
+                this.spacerTop.style.height = `${Math.max(0, Math.round(curTop - estH))}px`;
+            }
+            if (this.visibleRange && id < this.visibleRange.start) {
+                this.visibleRange = { start: id, end: this.visibleRange.end };
+            }
+        } else if (isBottomSide) {
+            if (this.spacerBottom && this.spacerBottom.style) {
+                const curBottom = parseFloat(this.spacerBottom.style.height) || 0;
+                this.spacerBottom.style.height = `${Math.max(0, Math.round(curBottom - estH))}px`;
+            }
+            if (this.visibleRange && id > this.visibleRange.end) {
+                this.visibleRange = { start: this.visibleRange.start, end: id };
+            }
+        }
+        this.totalMessages = Math.max(this.totalMessages, this.messageNodes.size);
+
+        this._dispatchMesReattached(node, id);
+        return node;
+    }
+
     /**
      * Toggles virtualization mode. Restores all nodes into DOM in chronological order when disabled.
      *
@@ -853,8 +1101,10 @@ class VirtualScroller {
                     for (let i = sortedMesIds.length - 1; i >= 0; i--) {
                         const node = this.messageNodes.get(sortedMesIds[i]);
                         if (!node) continue;
+                        this._clearContentVisibility(node);
                         if (node.parentNode !== this.container) {
                             this.detachedNodes.delete(node);
+                            this.detachedSides.delete(node);
                             if (typeof node.removeAttribute === 'function') {
                                 node.removeAttribute('data-st-virtual-detached');
                             }
@@ -883,6 +1133,8 @@ class VirtualScroller {
         return {
             totalMessages: this.messageNodes.size > 0 ? this.messageNodes.size : this.totalMessages,
             renderedDomNodes: renderedCount,
+            detachedCount: this.detachedNodes.size,
+            domVirtualMode: this.domVirtualMode,
             visibleRange: this.visibleRange,
             protectedIframeCount: this.protectedIframeCount,
             isEnabled: this.isEnabled,
@@ -894,7 +1146,9 @@ class VirtualScroller {
     }
 
     destroy() {
+        this.finishChatLoad({ triggerUpdate: false });
         this.setEnabled(false);
+        this.detachedSides.clear();
         if (this.resizeObserver) {
             try { this.resizeObserver.disconnect(); } catch (_) {}
             this.resizeObserver = null;

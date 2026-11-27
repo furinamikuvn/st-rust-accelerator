@@ -83,9 +83,7 @@ fn system_time_to_ms(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-fn format_iso8601_utc(epoch_ms: u64) -> String {
-    let total_secs = (epoch_ms / 1000) as i64;
-    let millis = epoch_ms % 1000;
+fn utc_ymdhms_from_epoch_secs(total_secs: i64) -> (i64, u64, u64, i64, i64, i64) {
     let days = total_secs.div_euclid(86400);
     let secs_of_day = total_secs.rem_euclid(86400);
     let hour = secs_of_day / 3600;
@@ -103,6 +101,13 @@ fn format_iso8601_utc(epoch_ms: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d, hour, minute, second)
+}
+
+fn format_iso8601_utc(epoch_ms: u64) -> String {
+    let total_secs = (epoch_ms / 1000) as i64;
+    let millis = epoch_ms % 1000;
+    let (year, m, d, hour, minute, second) = utc_ymdhms_from_epoch_secs(total_secs);
 
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
@@ -110,30 +115,118 @@ fn format_iso8601_utc(epoch_ms: u64) -> String {
     )
 }
 
-fn format_humanized_datetime_utc(epoch_ms: u64) -> String {
+#[cfg(windows)]
+fn local_tm_from_epoch_secs(secs: i64) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+    }
+    extern "C" {
+        fn _localtime64_s(tm: *mut Tm, time: *const i64) -> i32;
+    }
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+    };
+    let rc = unsafe { _localtime64_s(&mut tm as *mut Tm, &secs as *const i64) };
+    if rc == 0 {
+        Some((
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn local_tm_from_epoch_secs(secs: i64) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    use std::ffi::{c_char, c_int, c_long};
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
+    }
+    let time_val = c_long::try_from(secs).ok()?;
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    let ptr = unsafe { localtime_r(&time_val as *const c_long, &mut tm as *mut Tm) };
+    if !ptr.is_null() {
+        Some((
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_tm_from_epoch_secs(_secs: i64) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    None
+}
+
+fn format_humanized_datetime_local(epoch_ms: u64) -> String {
     let total_secs = (epoch_ms / 1000) as i64;
     let millis = epoch_ms % 1000;
-    let days = total_secs.div_euclid(86400);
-    let secs_of_day = total_secs.rem_euclid(86400);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-
-    format!(
-        "{:04}-{:02}-{:02}@{:02}h{:02}m{:02}s{:03}ms",
-        year, m, d, hour, minute, second, millis
-    )
+    if let Some((year, month, day, hour, minute, second)) = local_tm_from_epoch_secs(total_secs) {
+        format!(
+            "{:04}-{:02}-{:02}@{:02}h{:02}m{:02}s{:03}ms",
+            year, month, day, hour, minute, second, millis
+        )
+    } else {
+        let (year, month, day, hour, minute, second) = utc_ymdhms_from_epoch_secs(total_secs);
+        format!(
+            "{:04}-{:02}-{:02}@{:02}h{:02}m{:02}s{:03}ms",
+            year, month, day, hour, minute, second, millis
+        )
+    }
 }
 
 fn js_string_utf16_len(val: &Value) -> usize {
@@ -691,7 +784,7 @@ pub fn scan_characters_shallow_batch_impl(
             let chat = parsed
                 .chat
                 .clone()
-                .unwrap_or_else(|| format!("{} - {}", parsed.name, format_humanized_datetime_utc(ctime_ms)));
+                .unwrap_or_else(|| format!("{} - {}", parsed.name, format_humanized_datetime_local(ctime_ms)));
 
             let shallow_obj = json!({
                 "shallow": true,
@@ -1263,6 +1356,78 @@ mod tests {
         assert_eq!(res3.cache_misses, 1);
         let arr3: Vec<Value> = serde_json::from_str(&res3.json_payload).unwrap();
         assert_eq!(arr3[1]["name"], json!("LegacyV1Updated"));
+
+        let _ = clear_character_stat_cache_impl();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_format_humanized_datetime_local_format_and_v1_fallback() {
+        let sample_ms: u64 = 1_764_250_245_789; // 2025-11-27T13:30:45.789Z
+        let formatted = format_humanized_datetime_local(sample_ms);
+        assert_eq!(formatted.len(), 25, "Expected YYYY-MM-DD@HHhMMmSSsMSms (25 chars), got {}", formatted);
+        assert_eq!(&formatted[4..5], "-");
+        assert_eq!(&formatted[7..8], "-");
+        assert_eq!(&formatted[10..11], "@");
+        assert_eq!(&formatted[13..14], "h");
+        assert_eq!(&formatted[16..17], "m");
+        assert_eq!(&formatted[19..20], "s");
+        assert_eq!(&formatted[23..25], "ms");
+        assert_eq!(&formatted[20..23], "789");
+
+        // Verify local_tm_from_epoch_secs returns valid local calendar fields when supported
+        if let Some((y, m, d, hh, mm, ss)) = local_tm_from_epoch_secs((sample_ms / 1000) as i64) {
+            let expected = format!(
+                "{:04}-{:02}-{:02}@{:02}h{:02}m{:02}s789ms",
+                y, m, d, hh, mm, ss
+            );
+            assert_eq!(formatted, expected);
+            assert!((1..=12).contains(&m));
+            assert!((1..=31).contains(&d));
+            assert!((0..=23).contains(&hh));
+            assert!((0..=59).contains(&mm));
+            assert!((0..=59).contains(&ss));
+        }
+
+        // Fallback safety on out-of-range timestamp (must never panic)
+        let overflow_fmt = format_humanized_datetime_local(u64::MAX);
+        assert!(overflow_fmt.contains('@') && overflow_fmt.ends_with("ms"));
+
+        // Verify V1 card without chat/create_date uses local humanized datetime for chat and UTC ISO8601 for create_date
+        let _ = clear_character_stat_cache_impl();
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("st_p25_local_time_{}_{}", std::process::id(), id));
+        let chars_dir = root.join("characters");
+        let chats_dir = root.join("chats");
+        fs::create_dir_all(&chars_dir).unwrap();
+        fs::create_dir_all(&chats_dir).unwrap();
+
+        let v1_no_dates = json!({
+            "name": "LocalV1",
+            "description": "No chat or create_date"
+        });
+        let png = make_png_with_chunks(&[
+            (b"IHDR", &[0u8; 13]),
+            (b"tEXt", &make_text_chunk("chara", &v1_no_dates)),
+        ]);
+        fs::write(chars_dir.join("LocalV1.png"), &png).unwrap();
+
+        let res = scan_characters_shallow_batch_impl(
+            chars_dir.to_str().unwrap(),
+            chats_dir.to_str().unwrap(),
+        )
+        .unwrap();
+        let arr: Vec<Value> = serde_json::from_str(&res.json_payload).unwrap();
+        assert_eq!(arr.len(), 1);
+        let ctime_ms = arr[0]["date_added"].as_u64().unwrap();
+        assert_eq!(
+            arr[0]["chat"].as_str().unwrap(),
+            format!("LocalV1 - {}", format_humanized_datetime_local(ctime_ms))
+        );
+        assert_eq!(
+            arr[0]["create_date"].as_str().unwrap(),
+            format_iso8601_utc(ctime_ms)
+        );
 
         let _ = clear_character_stat_cache_impl();
         let _ = fs::remove_dir_all(&root);

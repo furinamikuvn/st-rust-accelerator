@@ -151,6 +151,21 @@ function createFakeBrowserEnv() {
                 if (p === '#chat') return this.id === 'chat';
                 if (p.startsWith('#')) return this.id === p.slice(1);
                 if (p.startsWith('.')) return this.classList.contains(p.slice(1));
+                const attrStar = /^\[([a-zA-Z0-9_-]+)\*="([^"]+)"\]$/.exec(p);
+                if (attrStar) {
+                    const attrName = attrStar[1];
+                    const needle = attrStar[2];
+                    if (attrName === 'class') return this._className.includes(needle);
+                    if (attrName === 'id') return this.id.includes(needle);
+                    const val = this.getAttribute(attrName) || '';
+                    return val.includes(needle);
+                }
+                const attrEq = /^([a-zA-Z0-9_-]+)?(?:\.([a-zA-Z0-9_-]+))?\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/.exec(p);
+                if (attrEq) {
+                    if (attrEq[1] && this.tagName.toLowerCase() !== attrEq[1].toLowerCase()) return false;
+                    if (attrEq[2] && !this.classList.contains(attrEq[2])) return false;
+                    return this.getAttribute(attrEq[3]) === attrEq[4];
+                }
                 return this.tagName.toLowerCase() === p.toLowerCase();
             });
         }
@@ -737,6 +752,321 @@ async function main() {
 
             await indexMod.vaultClient.shutdown();
         } finally {
+            env.restore();
+        }
+    });
+
+    await runTest('6. [P2-2] UnifiedChatObserver Deep Subtree: <p><canvas>, <span><div.dream-panel>, <p><style> populate updatedMessages & guard/throttle immediately', async () => {
+        const env = createFakeBrowserEnv();
+        env.install();
+        try {
+            const { UnifiedChatObserver } = await import(toUrl(path.join(__dirname, 'unified-chat-observer.js')));
+            const { CssCompositorGuard } = await import(toUrl(path.join(__dirname, 'css-compositor-guard.js')));
+            const { CanvasThrottler } = await import(toUrl(path.join(__dirname, 'canvas-throttler.js')));
+
+            const observer = new UnifiedChatObserver({ chatSelector: '#chat' });
+            const batches = [];
+            observer.subscribe('spy', (b) => batches.push(b));
+            observer.start('#chat');
+
+            const compositor = new CssCompositorGuard({ chatSelector: '#chat', maxBlurPx: 8, unifiedObserver: observer });
+            compositor.init();
+            const throttler = new CanvasThrottler({ chatSelector: '#chat', unifiedObserver: observer });
+            throttler.init();
+
+            const mes20 = new env.MockElement('div', '', 'mes');
+            mes20.setAttribute('mesid', '20');
+            const mesText = new env.MockElement('div', '', 'mes_text');
+            mes20.appendChild(mesText);
+            env.chatEl.appendChild(mes20);
+
+            // 6a. <p><canvas></canvas></p> injected inside existing .mes_text must NOT be skipped
+            const pWithCanvas = new env.MockElement('p');
+            const injectedCanvas = new env.MockElement('canvas', 'injected-c');
+            pWithCanvas.appendChild(injectedCanvas);
+            mesText.appendChild(pWithCanvas);
+            observer.processMutations([{ type: 'childList', target: mesText, addedNodes: [pWithCanvas], removedNodes: [] }]);
+
+            assert.strictEqual(batches.length, 1);
+            assert.strictEqual(batches[0].addedMessages.length, 0);
+            assert.deepStrictEqual(batches[0].updatedMessages, [mes20]);
+            assert.strictEqual(throttler.canvasRegistry.has(injectedCanvas), true, 'Injected <canvas> inside <p> must be registered immediately');
+
+            // 6b. <span><div class="dream-panel" style="backdrop-filter: blur(24px); animation: spin 1s infinite"></div></span>
+            const spanWithPanel = new env.MockElement('span');
+            const dreamPanel = new env.MockElement('div', '', 'dream-panel');
+            dreamPanel.setAttribute('style', 'backdrop-filter: blur(24px); animation: spin 1s infinite');
+            spanWithPanel.appendChild(dreamPanel);
+            mesText.appendChild(spanWithPanel);
+            observer.processMutations([{ type: 'childList', target: mesText, addedNodes: [spanWithPanel], removedNodes: [] }]);
+
+            assert.strictEqual(batches.length, 2);
+            assert.deepStrictEqual(batches[1].updatedMessages, [mes20]);
+            assert.strictEqual(dreamPanel.getAttribute('data-st-compositor-guarded'), 'true', 'Injected .dream-panel inside <span> must be guarded immediately');
+            assert.ok(dreamPanel.getAttribute('style').includes('blur(8px)'), 'Injected backdrop-filter blur(24px) must be capped to blur(8px)');
+
+            // 6c. <p><style>...</style></p> must NOT be ignored by isInlineStreamOnly
+            const pWithStyle = new env.MockElement('p');
+            const styleTag = new env.MockElement('style');
+            styleTag.textContent = '.x { color: red; }';
+            pWithStyle.appendChild(styleTag);
+            mesText.appendChild(pWithStyle);
+            observer.processMutations([{ type: 'childList', target: mesText, addedNodes: [pWithStyle], removedNodes: [] }]);
+
+            assert.strictEqual(batches.length, 3);
+            assert.deepStrictEqual(batches[2].updatedMessages, [mes20]);
+
+            // 6d. Pure inline streaming still produces 0 batches
+            const beforeInline = batches.length;
+            for (let i = 0; i < 100; i++) {
+                const p = new env.MockElement('p');
+                const sp = new env.MockElement('span');
+                sp.appendChild(env.createMockTextNode(`tok_${i}`));
+                p.appendChild(sp);
+                observer.processMutations([{ type: 'childList', target: mesText, addedNodes: [p], removedNodes: [] }]);
+            }
+            assert.strictEqual(batches.length, beforeInline, 'Pure inline nested mutations must still produce 0 batches');
+
+            throttler.destroy();
+            compositor.destroy();
+            observer.destroy();
+        } finally {
+            env.restore();
+        }
+    });
+
+    await runTest('7. [P2-1] VirtualScroller: ensureMessageMounted(mesId) + CustomEvent + content-visibility mode', async () => {
+        const env = createFakeBrowserEnv();
+        env.install();
+        try {
+            const { VirtualScroller } = await import(toUrl(path.join(__dirname, 'dom-virtual-scroller.js')));
+            const scroller = new VirtualScroller('#chat', { maxVisibleItems: 18, estimatedItemHeight: 120 });
+            scroller.init();
+
+            for (let i = 0; i < 25; i++) {
+                const mes = new env.MockElement('div', '', 'mes');
+                mes.setAttribute('mesid', String(i));
+                env.chatEl.appendChild(mes);
+            }
+            env.chatEl.scrollTop = 2000;
+            env.chatEl.scrollHeight = 3000;
+            scroller.pendingBottomAnchor = false;
+            scroller.update();
+
+            assert.strictEqual(env.chatEl.querySelectorAll('.mes').length, 18, 'Default detach mode must keep 18 nodes');
+            assert.strictEqual(scroller.getStats().domVirtualMode, 'detach');
+            assert.strictEqual(scroller.messageNodes.get(2).parentNode, null, 'mesid 2 must be detached initially');
+            assert.strictEqual(scroller.spacerTop.style.height, '840px', 'Initial spacerTop must equal 7 * 120px');
+
+            const receivedEvents = [];
+            env.chatEl.addEventListener('st-rust:mes-reattached', (e) => receivedEvents.push(e));
+
+            const remounted = scroller.ensureMessageMounted(2);
+            assert.strictEqual(remounted, scroller.messageNodes.get(2));
+            assert.strictEqual(remounted.parentNode, env.chatEl, 'ensureMessageMounted(2) must re-attach node into #chat');
+            assert.strictEqual(scroller.detachedNodes.has(remounted), false);
+            assert.strictEqual(scroller.spacerTop.style.height, '720px', 'ensureMessageMounted(2) must decrement spacerTop by 120px');
+            assert.strictEqual(receivedEvents.length, 1);
+            assert.strictEqual(receivedEvents[0].detail.mesId, 2);
+            assert.strictEqual(receivedEvents[0].detail.element, remounted);
+
+            // Second top-side ensureMessageMounted(5) must ALSO decrement spacerTop accurately (840 -> 720 -> 600)
+            const remounted5 = scroller.ensureMessageMounted(5);
+            assert.strictEqual(remounted5.parentNode, env.chatEl);
+            assert.strictEqual(scroller.spacerTop.style.height, '600px', 'Second top-side ensureMessageMounted(5) must also decrement spacerTop by 120px');
+            assert.strictEqual(receivedEvents.length, 2);
+
+            // Verify ascending mesid order in #chat
+            const mountedIds = env.chatEl.querySelectorAll('.mes').map((n) => Number(n.getAttribute('mesid')));
+            assert.strictEqual(mountedIds[0], 2);
+            assert.strictEqual(mountedIds[1], 5);
+            for (let k = 1; k < mountedIds.length; k++) {
+                assert(mountedIds[k] > mountedIds[k - 1], 'Mounted .mes nodes must stay in ascending mesid order');
+            }
+
+            // Switch to content-visibility mode -> all 25 nodes remain in DOM with content-visibility: auto
+            scroller.setDomVirtualMode('content-visibility');
+            const cvStats = scroller.getStats();
+            assert.strictEqual(cvStats.domVirtualMode, 'content-visibility');
+            assert.strictEqual(cvStats.renderedDomNodes, 25, 'content-visibility mode must keep all 25 .mes nodes in DOM');
+            assert.strictEqual(cvStats.detachedCount, 0);
+            const offscreenNode = scroller.messageNodes.get(0);
+            assert.strictEqual(offscreenNode.style.contentVisibility, 'auto');
+            assert.ok(String(offscreenNode.style.containIntrinsicSize).includes('px'));
+            scroller.ensureMessageMounted(0);
+            assert.strictEqual(offscreenNode.style.contentVisibility, '', 'ensureMessageMounted in content-visibility mode clears contentVisibility');
+
+            // Switch back to detach -> cleans up content-visibility and restores 18-node window
+            scroller.setDomVirtualMode('detach');
+            assert.strictEqual(offscreenNode.style.contentVisibility, '');
+            assert.strictEqual(env.chatEl.querySelectorAll('.mes').length, 18);
+
+            scroller.destroy();
+        } finally {
+            env.restore();
+        }
+    });
+
+    await runTest('8. [P1-3 & P2-1] Sync boot hooks BEFORE await vaultClient.start() & Post-CHAT_CHANGED rAF Scroller', async () => {
+        const env = createFakeBrowserEnv();
+        env.install();
+
+        const listeners = new Map();
+        const ev = {
+            on(n, fn) { if (!listeners.has(n)) listeners.set(n, []); listeners.get(n).push(fn); },
+            makeFirst(n, fn) {
+                if (!listeners.has(n)) listeners.set(n, []);
+                const idx = listeners.get(n).indexOf(fn);
+                if (idx > -1) listeners.get(n).splice(idx, 1);
+                listeners.get(n).unshift(fn);
+            },
+            makeLast(n, fn) {
+                if (!listeners.has(n)) listeners.set(n, []);
+                const idx = listeners.get(n).indexOf(fn);
+                if (idx > -1) listeners.get(n).splice(idx, 1);
+                listeners.get(n).push(fn);
+            },
+            async emit(n, ...args) { for (const fn of [...(listeners.get(n) || [])]) await fn(...args); },
+        };
+
+        const chatMsgs = Array.from({ length: 24 }, (_, idx) => ({
+            name: idx % 2 === 0 ? 'Sensei' : 'Mira',
+            is_user: idx % 2 === 0,
+            mes: `Turn ${idx}`,
+        }));
+
+        let resolveWorkerStart = null;
+        const origWorker = globalThis.Worker;
+        globalThis.Worker = class DelayedMockWorker {
+            constructor() {
+                this._listeners = new Set();
+            }
+            addEventListener(t, fn) { if (t === 'message') this._listeners.add(fn); }
+            postMessage(req) {
+                if (req.type === 'INIT_WASM') {
+                    resolveWorkerStart = () => {
+                        for (const fn of this._listeners) {
+                            fn({
+                                data: {
+                                    id: req.id,
+                                    ok: true,
+                                    payload: {
+                                        storageBackend: 'memory',
+                                        zeroRomMode: true,
+                                        romBytesUsed: 0,
+                                        codecPreference: 'lz4',
+                                        arenaMaxBytes: 32 * 1024 * 1024,
+                                        linearMemoryBytes: 1024 * 1024,
+                                    },
+                                },
+                            });
+                        }
+                    };
+                } else {
+                    for (const fn of this._listeners) fn({ data: { id: req.id, ok: true, payload: {} } });
+                }
+            }
+            terminate() { this._listeners.clear(); }
+        };
+
+        globalThis.window.TavernHelper = {
+            getVariables: () => ({}),
+            getAllVariables: () => ({}),
+        };
+        globalThis.window.SillyTavern = {
+            getContext: () => ({
+                chat: chatMsgs,
+                characters: [],
+                chatMetadata: {},
+                eventTypes: {
+                    APP_READY: 'app_ready',
+                    CHAT_CHANGED: 'chat_id_changed',
+                    CHAT_LOADED: 'chatLoaded',
+                    WORLDINFO_ENTRIES_LOADED: 'worldinfo_entries_loaded',
+                },
+                eventSource: ev,
+            }),
+        };
+
+        try {
+            const indexMod = await import(toUrl(path.join(__dirname, `index.js?p25_t8=${Date.now()}`)));
+            const bootPromise = indexMod.initExtension();
+
+            // BEFORE vaultClient.start() resolves: EventSource hooks & TavernHelper read hooks MUST already be installed synchronously!
+            assert.strictEqual(
+                globalThis.window.TavernHelper.getVariables.__stRustReadGuarded,
+                true,
+                'TavernHelper.getVariables must be guarded synchronously before await vaultClient.start()'
+            );
+            assert.ok(
+                (listeners.get('chat_id_changed') || []).length >= 2,
+                'CHAT_CHANGED hooks (makeFirst hydrate + makeLast scroller) must be registered synchronously before vaultClient.start()'
+            );
+            assert.ok(
+                (listeners.get('worldinfo_entries_loaded') || []).length >= 2,
+                'WORLDINFO_ENTRIES_LOADED hooks must be registered synchronously before vaultClient.start()'
+            );
+
+            // Resolve delayed Worker startup and finish initExtension()
+            assert.ok(typeof resolveWorkerStart === 'function');
+            resolveWorkerStart();
+            await bootPromise;
+
+            // Simulate ST fetching /api/chats/get (triggers scroller.beginChatLoad()) + rendering 24 .mes nodes
+            // AND MutationObserver firing BEFORE CHAT_CHANGED emits (real Chromium await printMessages() behavior)
+            const api = globalThis.window.__ST_RUST_ACCELERATOR;
+            api.scroller.beginChatLoad();
+            const addedNodes = [];
+            for (let i = 0; i < 24; i++) {
+                const mes = new env.MockElement('div', '', 'mes');
+                mes.setAttribute('mesid', String(i));
+                env.chatEl.appendChild(mes);
+                addedNodes.push(mes);
+            }
+            api.unifiedObserver.processMutations([
+                { type: 'childList', target: env.chatEl, addedNodes, removedNodes: [] },
+            ]);
+            assert.strictEqual(
+                env.chatEl.querySelectorAll('.mes').length,
+                24,
+                'VirtualScroller must NOT detach .mes nodes during printMessages() before CHAT_CHANGED emits'
+            );
+
+            // Register a simulated third-party extension (e.g., st-memory-enhancement / LittleWhiteBox) on CHAT_CHANGED
+            // and re-assert APP_READY makeLast ordering
+            let sawCountDuringChatChanged = 0;
+            ev.on('chat_id_changed', () => {
+                sawCountDuringChatChanged = env.chatEl.querySelectorAll('.mes').length;
+            });
+            await ev.emit('app_ready');
+
+            env.chatEl.scrollTop = 2000;
+            await ev.emit('chat_id_changed', 'chat_p25');
+
+            assert.strictEqual(
+                sawCountDuringChatChanged,
+                24,
+                'Third-party extensions on CHAT_CHANGED must see ALL 24 .mes elements before VirtualScroller trims'
+            );
+
+            // Flush rAF post-pass -> VirtualScroller trims down to 18 visible nodes
+            env.flushNativeRAF(16.6);
+            assert.strictEqual(
+                env.chatEl.querySelectorAll('.mes').length,
+                18,
+                'Post-CHAT_CHANGED rAF pass must virtualize #chat down to 18 DOM nodes'
+            );
+
+            // Verify setDomVirtualMode syncs UI selector & switches cleanly
+            api.setDomVirtualMode('content-visibility');
+            assert.strictEqual(api.getStats().domVirtualMode, 'content-visibility');
+            assert.strictEqual(env.chatEl.querySelectorAll('.mes').length, 24);
+            api.setDomVirtualMode('detach');
+            assert.strictEqual(env.chatEl.querySelectorAll('.mes').length, 18);
+
+            await indexMod.vaultClient.shutdown();
+        } finally {
+            globalThis.Worker = origWorker;
             env.restore();
         }
     });

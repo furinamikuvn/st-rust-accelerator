@@ -26,6 +26,41 @@ function sha256File(filePath) {
     return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+function humanizedDateTime(timestamp = Date.now()) {
+    const date = new Date(timestamp);
+    const dt = {
+        year: date.getFullYear(),
+        month: date.getMonth() + 1,
+        day: date.getDate(),
+        hour: date.getHours(),
+        minute: date.getMinutes(),
+        second: date.getSeconds(),
+        millisecond: date.getMilliseconds(),
+    };
+    for (const key in dt) {
+        const padLength = key === 'millisecond' ? 3 : 2;
+        dt[key] = dt[key].toString().padStart(padLength, '0');
+    }
+    return `${dt.year}-${dt.month}-${dt.day}@${dt.hour}h${dt.minute}m${dt.second}s${dt.millisecond}ms`;
+}
+
+function buildMinimalPngWithChara(cardObj) {
+    const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const makeChunk = (type, data) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeBuf = Buffer.from(type, 'ascii');
+        const crc = Buffer.alloc(4);
+        return Buffer.concat([len, typeBuf, data, crc]);
+    };
+    const ihdr = makeChunk('IHDR', Buffer.alloc(13));
+    const b64 = Buffer.from(JSON.stringify(cardObj), 'utf8').toString('base64');
+    const textData = Buffer.concat([Buffer.from('chara\0', 'ascii'), Buffer.from(b64, 'ascii')]);
+    const text = makeChunk('tEXt', textData);
+    const iend = makeChunk('IEND', Buffer.alloc(0));
+    return Buffer.concat([sig, ihdr, text, iend]);
+}
+
 function calculateDataSizeJs(data) {
     return typeof data === 'object' && data !== null
         ? Object.values(data).reduce((acc, val) => acc + String(val).length, 0)
@@ -239,8 +274,48 @@ async function runMainTests() {
         assert.strictEqual(fastRes.headers['x-st-rust-gear'], '2');
         assert.strictEqual(fastRes.body.length, realPngs.length);
 
+        // Verify V1 card local-time humanizedDateTime parity (P2-3) & UTC create_date parity
+        const v1Sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'st-p25-localtime-'));
+        try {
+            const v1Chars = path.join(v1Sandbox, 'characters');
+            const v1Chats = path.join(v1Sandbox, 'chats');
+            fs.mkdirSync(v1Chars, { recursive: true });
+            fs.mkdirSync(v1Chats, { recursive: true });
+
+            const v1PngPath = path.join(v1Chars, 'V1NoDate.png');
+            fs.writeFileSync(v1PngPath, buildMinimalPngWithChara({
+                name: 'V1NoDate',
+                description: 'V1 card without chat or create_date',
+            }));
+            const stat = fs.statSync(v1PngPath);
+
+            addon.clearCharacterStatCache();
+            const v1Scan = addon.scanCharactersShallowBatch(v1Chars, v1Chats);
+            assert.strictEqual(v1Scan.count, 1);
+            const [v1Card] = JSON.parse(v1Scan.jsonPayload);
+            const expectedChat = `${v1Card.name} - ${humanizedDateTime(v1Card.date_added)}`;
+            assert.strictEqual(
+                v1Card.chat,
+                expectedChat,
+                `V1 card chat must match Node local humanizedDateTime(ctimeMs): got ${v1Card.chat}, expected ${expectedChat}`
+            );
+            assert.strictEqual(
+                v1Card.create_date,
+                new Date(v1Card.date_added).toISOString(),
+                'create_date must match UTC toISOString(ctimeMs)'
+            );
+            const expectedBirthtime = Math.trunc(stat.birthtimeMs || stat.ctimeMs);
+            assert(
+                Math.abs(v1Card.date_added - expectedBirthtime) <= 50,
+                `date_added (${v1Card.date_added}) should match file birthtimeMs (${expectedBirthtime})`
+            );
+        } finally {
+            addon.clearCharacterStatCache();
+            fs.rmSync(v1Sandbox, { recursive: true, force: true });
+        }
+
         console.log(
-            `[PASS] Test 2: ${realPngs.length} real PNGs scanned (cold=${coldScan.durationMs.toFixed(1)}ms, warm=${warmScan.durationMs.toFixed(1)}ms), 1:1 toShallow parity & SHA-256 100%`
+            `[PASS] Test 2: ${realPngs.length} real PNGs scanned (cold=${coldScan.durationMs.toFixed(1)}ms, warm=${warmScan.durationMs.toFixed(1)}ms), 1:1 toShallow + V1 local-time parity & SHA-256 100%`
         );
     }
 

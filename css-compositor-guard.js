@@ -122,6 +122,11 @@ class CssCompositorGuard {
                 this.inspectAndAttach(node);
             }
         }
+        if (Array.isArray(batch.updatedMessages)) {
+            for (const node of batch.updatedMessages) {
+                this.inspectAndAttach(node);
+            }
+        }
         if (Array.isArray(batch.addedIframes)) {
             for (const iframe of batch.addedIframes) {
                 if (this._isTargetHudIframe(iframe)) {
