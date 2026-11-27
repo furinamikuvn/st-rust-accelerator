@@ -445,7 +445,411 @@ async function runTests() {
         }
     }
 
-    console.log(`\nALL P21 UNIT/INTEGRATION TESTS PASSED (${passed}/3)!`);
+    // ─── Test 4: P24 Flat-Index Identity, UID Collisions, Cache Fingerprint, parseDecorators & Guardrails ───
+    {
+        const scanner = new WorldbookFastScanner({ wordBoundaryMode: 'unicode' });
+
+        // 4a. UID=0 collision across all 4 buckets + multi-turn cache hit with fresh cloned objects
+        const makeTurnPayload = () => ({
+            globalLore: [
+                { uid: 0, world: 'GlobalW', key: ['unused'], constant: true, content: 'Global const', disable: false },
+                { uid: 1, world: 'GlobalW', key: ['miss_global'], content: 'Global miss', disable: false },
+            ],
+            characterLore: [
+                { uid: 0, world: 'CharW', key: ['char_hit'], constant: false, content: 'Char hit', disable: false },
+                { uid: 1, world: 'CharW', key: ['miss_char'], constant: false, content: 'Char miss', disable: false },
+            ],
+            chatLore: [
+                { uid: 0, world: 'ChatW', key: ['chat_hit'], constant: false, content: 'Chat hit', disable: false },
+            ],
+            personaLore: [
+                { uid: 0, world: 'PersonaW', key: ['persona_hit'], constant: false, content: 'Persona hit', disable: false },
+            ],
+        });
+
+        const turn1 = makeTurnPayload();
+        const r1 = scanner.prefilterLoadedEntries(turn1, {
+            messages: ['char_hit chat_hit persona_hit'],
+            scanDepth: 4,
+            recursive: true,
+        });
+        assert.equal(r1.kept, 4, 'All 4 distinct uid=0 entries across buckets must stay kept');
+        assert.equal(r1.skipped, 2, 'Both uid=1 misses must be disabled');
+        assert.notEqual(turn1.globalLore[0].disable, true);
+        assert.notEqual(turn1.characterLore[0].disable, true);
+        assert.notEqual(turn1.chatLore[0].disable, true);
+        assert.notEqual(turn1.personaLore[0].disable, true);
+        assert.equal(turn1.globalLore[1].disable, true);
+        assert.equal(turn1.characterLore[1].disable, true);
+
+        // Verify zero `entry` object references stored on compiledEntries
+        assert.ok(scanner.latestCompiled && scanner.latestCompiled.compiledEntries.length > 0);
+        for (const item of scanner.latestCompiled.compiledEntries) {
+            assert.equal('entry' in item, false, 'compiledEntries must NOT store entry object references');
+        }
+
+        // Turn 2: fresh cloned objects hitting compiledCache MUST still keep uid=0 entries!
+        const hitsBefore = scanner.getStats().compileCacheHits;
+        const turn2 = makeTurnPayload();
+        const r2 = scanner.prefilterLoadedEntries(turn2, {
+            messages: ['char_hit chat_hit persona_hit'],
+            scanDepth: 4,
+            recursive: true,
+        });
+        assert.ok(scanner.getStats().compileCacheHits > hitsBefore, 'Turn 2 must hit compiledCache');
+        assert.equal(r2.kept, 4, 'Cache-hit Turn 2 must keep all 4 freshly cloned uid=0 entries');
+        assert.equal(r2.skipped, 2);
+        assert.notEqual(turn2.characterLore[0].disable, true);
+        assert.notEqual(turn2.chatLore[0].disable, true);
+        assert.notEqual(turn2.personaLore[0].disable, true);
+
+        // 4b. Cache invalidation on content edit, metadata edit, and dynamic macro substitution
+        let macroSword = 'Excalibur';
+        const subFn = (s) => String(s).replace(/\{\{getvar::sword\}\}/g, macroSword);
+        const macroPayload1 = {
+            globalLore: [{ uid: 10, world: 'MacroW', key: ['{{getvar::sword}}'], content: 'Holy blade', disable: false }],
+            characterLore: [], chatLore: [], personaLore: [],
+        };
+        const mRes1 = scanner.prefilterLoadedEntries(macroPayload1, {
+            messages: ['wielding Excalibur'],
+            substituteParams: subFn,
+        });
+        assert.equal(mRes1.kept, 1);
+
+        macroSword = 'Durandal';
+        const macroPayload2 = {
+            globalLore: [{ uid: 10, world: 'MacroW', key: ['{{getvar::sword}}'], content: 'Holy blade', disable: false }],
+            characterLore: [], chatLore: [], personaLore: [],
+        };
+        const mRes2 = scanner.prefilterLoadedEntries(macroPayload2, {
+            messages: ['wielding Excalibur'],
+            substituteParams: subFn,
+        });
+        assert.equal(mRes2.skipped, 1, 'Macro key change must invalidate cache & recompile');
+
+        // Content edit + metadata edits (preventRecursion / scanMask / probability) must invalidate cache
+        const cEdit1 = {
+            globalLore: [{ uid: 20, world: 'MetaW', key: ['k1'], content: 'Body A', preventRecursion: false, disable: false }],
+            characterLore: [], chatLore: [], personaLore: [],
+        };
+        const cEdit2 = {
+            globalLore: [{ uid: 20, world: 'MetaW', key: ['k1'], content: '@@activate\nBody A', preventRecursion: false, disable: false }],
+            characterLore: [], chatLore: [], personaLore: [],
+        };
+        scanner.prefilterLoadedEntries(cEdit1, { messages: ['no match'] });
+        assert.equal(cEdit1.globalLore[0].disable, true);
+        scanner.prefilterLoadedEntries(cEdit2, { messages: ['no match'] });
+        assert.notEqual(cEdit2.globalLore[0].disable, true, 'Content edit adding @@activate must invalidate cache');
+
+        // 4c. Live parseDecorators parity (`fallbacked` @@@activate)
+        assert.deepEqual(parseDecorators('@@@activate\nBody'), [[], 'Body']);
+        assert.deepEqual(parseDecorators('@@if x\n@@@activate\nBody'), [['@@activate'], 'Body']);
+        assert.deepEqual(parseDecorators('@@if x\n@@preprocessing\n@@@dont_activate\nBody'), [['@@dont_activate'], 'Body']);
+        assert.deepEqual(parseDecorators('@@activate\nBody'), [['@@activate'], 'Body']);
+
+        // 4d. Expanded _classifyAlwaysKeep guardrails
+        const guardPayload = {
+            globalLore: [
+                { uid: 77, world: 'ExtW', key: ['never'], content: 'Triggers hop_ext', disable: false },
+                { uid: 78, world: 'ExtW', key: ['hop_ext'], content: 'Kept via ext recursion', disable: false },
+                { uid: 79, world: 'ExtW', key: ['never_delay'], delayUntilRecursion: 2, content: 'Delay kept', disable: false },
+                { uid: 80, world: 'ExtW', key: ['never_if'], content: '@@if cond\nBody', disable: false },
+                { uid: 81, world: 'ExtW', key: ['never_prep'], content: '@@preprocessing\nBody', disable: false },
+                { uid: 82, world: 'ExtW', key: ['never_ejs_content'], content: 'Hello <%= user %>', disable: false },
+                { uid: 83, world: 'ExtW', key: ['<%= dynamicKey %>'], content: 'EJS key', disable: false },
+                { uid: 84, world: 'ExtW', key: ['plain'], selective: true, keysecondary: ['<% sec %>'], content: 'EJS sec', disable: false },
+                { uid: 85, world: 'ExtW', key: ['definitely_unused'], content: 'Should skip', disable: false },
+            ],
+            characterLore: [], chatLore: [], personaLore: [],
+        };
+        const gRes = scanner.prefilterLoadedEntries(guardPayload, {
+            messages: ['plain'],
+            recursive: true,
+            externalActivations: new Set(['ExtW.77']),
+        });
+        assert.equal(gRes.skipped, 1, 'Only uid=85 must be disabled; all guarded entries must survive');
+        assert.equal(guardPayload.globalLore.find(e => e.uid === 85).disable, true);
+        for (const keepUid of [77, 78, 79, 80, 81, 82, 83, 84]) {
+            assert.notEqual(guardPayload.globalLore.find(e => e.uid === keepUid).disable, true, `Guarded uid=${keepUid} must stay kept`);
+        }
+
+        // 4e. Multi-level delayUntilRecursion when level 1 entry has empty content (level 2 uses level 0 recurseBody)
+        const delayChain = [
+            { uid: 901, world: 'DW', key: ['hello'], content: 'level2_key', disable: false },
+            { uid: 902, world: 'DW', key: ['hello'], delayUntilRecursion: 1, content: '', disable: false },
+            { uid: 903, world: 'DW', key: ['level2_key'], delayUntilRecursion: 2, content: 'Final level 2', disable: false },
+        ];
+        const delayScan = scanner.scanMessages(delayChain, ['hello'], { recursive: true, maxRecursionSteps: 8 });
+        const delayHitUids = new Set(delayScan.entries.map(e => e.uid));
+        assert.equal(delayHitUids.has(903), true, 'delayUntilRecursion level 2 must still execute when level 1 entry had empty content');
+
+        passed++;
+        console.log('PASS [4]: P24 Flat-Index Identity, UID collision safety, full fingerprint/macroStamp, parseDecorators fallbacked, and _classifyAlwaysKeep guardrails verified.');
+    }
+
+    // ─── Test 5: index.js Dual-Hook Split, Generation Gating, FORCE_ACTIVATE, Prompt Regex Bypass & chatForWI ───
+    {
+        class FaithfulMockEmitter {
+            constructor() { this.events = {}; }
+            on(ev, fn) {
+                if (!this.events[ev]) this.events[ev] = [];
+                this.events[ev].push(fn);
+            }
+            makeFirst(ev, fn) {
+                if (!this.events[ev]) this.events[ev] = [];
+                const idx = this.events[ev].indexOf(fn);
+                if (idx > -1) this.events[ev].splice(idx, 1);
+                this.events[ev].unshift(fn);
+            }
+            makeLast(ev, fn) {
+                if (!this.events[ev]) this.events[ev] = [];
+                const idx = this.events[ev].indexOf(fn);
+                if (idx > -1) this.events[ev].splice(idx, 1);
+                this.events[ev].push(fn);
+            }
+            async emit(ev, ...args) {
+                const list = [...(this.events[ev] || [])];
+                for (const fn of list) await fn(...args);
+            }
+        }
+
+        const prevWin = globalThis.window;
+        const prevST = globalThis.SillyTavern;
+        const prevFetch = globalThis.fetch;
+
+        try {
+            const ev = new FaithfulMockEmitter();
+            const callOrder = [];
+            let genType = 'normal';
+            let includeNames = true;
+            let minActivations = 0;
+            let regexScripts = [];
+            let extensionPrompts = {};
+
+            let groupId = null;
+            let charDescription = 'Companion of {{user}}';
+            let chatMetadata = {};
+
+            const charBook = { entries: { 0: { uid: 0, key: ['Aria'], content: 'Aria lore' } } };
+            const characters = [
+                {
+                    name: 'Aria',
+                    avatar: 'aria.png',
+                    json_data: '',
+                    __st_rust_stripped: true,
+                    description: charDescription,
+                    data: { name: 'Aria', description: charDescription, character_book: '__ST_RUST_STRIPPED__', extensions: {} },
+                },
+            ];
+            const chat = [
+                { name: 'System', is_system: true, mes: 'sys_secret_keyword' },
+                { name: 'Sensei', is_user: true, mes: 'Hello Aria', extra: { title: 'TitleKeyword', media: [{ title: 'MediaKeyword' }] } },
+                { name: 'Aria', is_user: false, mes: 'Reply text' },
+            ];
+
+            globalThis.window = globalThis;
+            globalThis.fetch = async (url) => {
+                if (String(url).includes('/api/characters/get')) {
+                    return new Response(JSON.stringify({ name: 'Aria', avatar: 'aria.png', description: charDescription, data: { name: 'Aria', description: charDescription, character_book: charBook } }), {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    });
+                }
+                return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+            };
+            globalThis.SillyTavern = {
+                getContext: () => ({
+                    characters,
+                    groups: [],
+                    characterId: 0,
+                    groupId,
+                    chatId: 'p24_test_chat',
+                    chat,
+                    chatMetadata,
+                    name1: 'Sensei',
+                    name2: 'Aria',
+                    eventSource: ev,
+                    eventTypes: {
+                        WORLDINFO_ENTRIES_LOADED: 'worldinfo_entries_loaded',
+                        WORLDINFO_FORCE_ACTIVATE: 'worldinfo_force_activate',
+                        WORLDINFO_SCAN_DONE: 'worldinfo_scan_done',
+                        GENERATION_STARTED: 'generation_started',
+                        GENERATION_ENDED: 'generation_ended',
+                        GENERATION_STOPPED: 'generation_stopped',
+                        GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
+                        CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
+                        CHAT_CHANGED: 'chat_id_changed',
+                        CHAT_LOADED: 'chatLoaded',
+                        CHARACTER_EDITOR_OPENED: 'character_editor_opened',
+                        APP_READY: 'app_ready',
+                    },
+                    worldInfoSettings: {
+                        world_info_depth: 2,
+                        world_info_include_names: includeNames,
+                        world_info_min_activations: minActivations,
+                        world_info_recursive: true,
+                    },
+                    extensionSettings: {
+                        regex: regexScripts,
+                        disabledExtensions: [],
+                    },
+                    extensionPrompts,
+                    substituteParams: (s) => String(s).replace(/\{\{user\}\}/g, 'Sensei'),
+                    getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+                }),
+            };
+
+            const mod = await import('./index.js');
+            mod.initNetworkInterceptor();
+            mod.rehydrationGuard.registerKnownStrippedAvatars(['aria.png'], false);
+
+            // Simulate ST-Prompt-template listener registered via ev.on BEFORE & AFTER app_ready
+            ev.on('worldinfo_entries_loaded', async (payload) => {
+                callOrder.push('st_prompt_template');
+                assert.equal(typeof characters[0].data.character_book, 'object', 'makeFirst hydrate must run before ST-Prompt-template');
+                // Simulate ST-Prompt-template force activating uid=999
+                await ev.emit('worldinfo_force_activate', [{ world: 'CharW', uid: 999 }]);
+            });
+            mod.installEventSourceHooks(ev);
+            // Simulate another extension registering later via ev.on, then app_ready re-asserting makeLast
+            ev.on('worldinfo_entries_loaded', () => {
+                callOrder.push('late_extension');
+            });
+            await ev.emit('app_ready');
+
+            const wiListeners = ev.events['worldinfo_entries_loaded'];
+            assert.equal(wiListeners.length, 4, 'Dual-hook split + 2 external listeners');
+
+            // 5a. Outside GENERATION_STARTED (CHAT_CHANGED dry-run / generateRaw / processWorldInfo) -> MUST BYPASS mutation!
+            const dryPayload = {
+                globalLore: [{ uid: 50, world: 'GW', key: ['unmatched_dry'], content: 'Should NOT disable outside generation', disable: false }],
+                characterLore: [], chatLore: [], personaLore: [],
+            };
+            await ev.emit('worldinfo_entries_loaded', dryPayload);
+            assert.notEqual(dryPayload.globalLore[0].disable, true, 'Must NOT mutate entry.disable outside GENERATION_STARTED');
+            assert.equal(callOrder[0], 'st_prompt_template');
+            assert.equal(callOrder[1], 'late_extension');
+
+            // 5b. Inside GENERATION_STARTED -> mutates unreachable entries, preserves FORCE_ACTIVATE, clears on WORLDINFO_SCAN_DONE
+            await ev.emit('generation_started', 'normal', { quiet_prompt: 'QuietKey' }, false);
+            const activePayload = {
+                globalLore: [
+                    { uid: 1, world: 'GW', key: ['Aria'], content: 'Hit from chat', disable: false },
+                    { uid: 2, world: 'GW', key: ['TitleKeyword'], content: 'Hit from extra.title', disable: false },
+                    { uid: 3, world: 'GW', key: ['MediaKeyword'], content: 'Hit from extra.media[].title', disable: false },
+                    { uid: 4, world: 'GW', key: ['Sensei'], content: 'Hit from world_info_include_names', disable: false },
+                    { uid: 5, world: 'GW', key: ['QuietKey'], content: 'Hit from quiet_prompt', disable: false },
+                    { uid: 6, world: 'GW', key: ['sys_secret_keyword'], content: 'Must skip because is_system filtered out', disable: false },
+                    { uid: 7, world: 'GW', key: ['totally_missing'], content: 'Must skip', disable: false },
+                ],
+                characterLore: [
+                    { uid: 999, world: 'CharW', key: ['never_matched'], content: 'Kept via WORLDINFO_FORCE_ACTIVATE', disable: false },
+                ],
+                chatLore: [],
+                personaLore: [],
+            };
+            await ev.emit('worldinfo_entries_loaded', activePayload);
+            assert.notEqual(activePayload.globalLore.find(e => e.uid === 1).disable, true);
+            assert.notEqual(activePayload.globalLore.find(e => e.uid === 2).disable, true, 'extra.title must be scanned');
+            assert.notEqual(activePayload.globalLore.find(e => e.uid === 3).disable, true, 'extra.media[].title must be scanned');
+            assert.notEqual(activePayload.globalLore.find(e => e.uid === 4).disable, true, 'msg.name must be scanned when include_names=true');
+            assert.notEqual(activePayload.globalLore.find(e => e.uid === 5).disable, true, 'quiet_prompt must be scanned');
+            assert.equal(activePayload.globalLore.find(e => e.uid === 6).disable, true, 'is_system message must be filtered out');
+            assert.equal(activePayload.globalLore.find(e => e.uid === 7).disable, true, 'Unmatched entry must be disabled inside active generation');
+            assert.notEqual(activePayload.characterLore[0].disable, true, 'WORLDINFO_FORCE_ACTIVATE entry must be kept');
+
+            // WORLDINFO_SCAN_DONE clears generation window & externalActivations
+            await ev.emit('worldinfo_scan_done');
+            const postDonePayload = {
+                globalLore: [{ uid: 7, world: 'GW', key: ['totally_missing'], content: 'Must stay enabled after scan done', disable: false }],
+                characterLore: [{ uid: 999, world: 'CharW', key: ['never_matched'], content: 'No longer force activated', disable: false }],
+                chatLore: [], personaLore: [],
+            };
+            await ev.emit('worldinfo_entries_loaded', postDonePayload);
+            assert.notEqual(postDonePayload.globalLore[0].disable, true, 'Window must be closed after WORLDINFO_SCAN_DONE');
+
+            // Verify prompt-only Regex script with non-empty replaceString bypasses prefilter mutation
+            regexScripts = [{ id: 'r1', disabled: false, promptOnly: true, findRegex: '/foo/g', replaceString: 'synthesized_kw', placement: [2] }];
+            await ev.emit('generation_started', 'normal', {}, false);
+            const regexBypassPayload = {
+                globalLore: [{ uid: 7, world: 'GW', key: ['synthesized_kw'], content: 'Must NOT disable when promptOnly regex active', disable: false }],
+                characterLore: [], chatLore: [], personaLore: [],
+            };
+            await ev.emit('worldinfo_entries_loaded', regexBypassPayload);
+            assert.notEqual(regexBypassPayload.globalLore[0].disable, true, 'Active promptOnly synthesis regex must bypass prefilter');
+            await ev.emit('generation_ended');
+
+            // Empty replaceString promptOnly regex (like ST-Prompt-template <%...%> filter) does NOT bypass
+            regexScripts = [{ id: 'r2', disabled: false, promptOnly: true, findRegex: '/<%[\\s\\S]*?%>/g', replaceString: '', placement: [2] }];
+            await ev.emit('generation_started', 'swipe', {}, false);
+            const swipeOpts = mod.buildWorldInfoPrefilterOptions(globalThis.SillyTavern.getContext());
+            assert.equal(swipeOpts.scanDepth, 3, 'Swipe must add +1 margin to base depth (2 -> 3)');
+            assert.equal(swipeOpts.perEntryScanDepthMargin, 1);
+
+            // Avoid duplicating quiet_prompt when extensionPrompts already carries QUIET_PROMPT
+            extensionPrompts = { QUIET_PROMPT: { value: 'QuietKey', scan: true } };
+            await ev.emit('generation_started', 'normal', { quiet_prompt: 'QuietKey' }, false);
+            const qOpts = mod.buildWorldInfoPrefilterOptions(globalThis.SillyTavern.getContext());
+            assert.equal(qOpts.injectBuffer.filter(x => x === 'QuietKey').length, 1, 'quiet_prompt must NOT be duplicated when extensionPrompts already has it');
+            await ev.emit('generation_stopped');
+
+            // dryRun=true in GENERATION_STARTED must NOT enter generation window or mutate entries
+            await ev.emit('generation_started', 'normal', {}, true);
+            const dryRunPayload = {
+                globalLore: [{ uid: 51, world: 'GW', key: ['never_dry_run'], content: 'Must stay enabled on dryRun', disable: false }],
+                characterLore: [], chatLore: [], personaLore: [],
+            };
+            await ev.emit('worldinfo_entries_loaded', dryRunPayload);
+            assert.notEqual(dryRunPayload.globalLore[0].disable, true, 'GENERATION_STARTED with dryRun=true must NOT mutate entries');
+
+            // Intermediate WORLDINFO_SCAN_DONE (state.next > 0) must keep window/externalActivations alive until state.next === 0
+            await ev.emit('generation_started', 'normal', {}, false);
+            await ev.emit('worldinfo_force_activate', [{ world: 'CharW', uid: 888 }]);
+            await ev.emit('worldinfo_scan_done', { state: { next: 2 } });
+            const midScanPayload = {
+                globalLore: [{ uid: 52, world: 'GW', key: ['never_mid'], content: 'Must skip while window still open', disable: false }],
+                characterLore: [{ uid: 888, world: 'CharW', key: ['never_ext'], content: 'Must keep external activation until next===0', disable: false }],
+                chatLore: [], personaLore: [],
+            };
+            await ev.emit('worldinfo_entries_loaded', midScanPayload);
+            assert.equal(midScanPayload.globalLore[0].disable, true);
+            assert.notEqual(midScanPayload.characterLore[0].disable, true);
+            await ev.emit('worldinfo_scan_done', { state: { next: 0 } });
+
+            // globalScanData macro substitution + chatMetadata.scenario + Group Chat conservative globalScanDataProvided
+            chatMetadata = { scenario: 'Crimson Citadel' };
+            const macroDescOpts = mod.buildWorldInfoPrefilterOptions(globalThis.SillyTavern.getContext());
+            assert.equal(macroDescOpts.globalScanData.characterDescription, 'Companion of Sensei');
+            assert.equal(macroDescOpts.globalScanData.scenario, 'Crimson Citadel');
+            assert.equal(macroDescOpts.globalScanDataProvided, true);
+            groupId = 'group_1';
+            const grpOpts = mod.buildWorldInfoPrefilterOptions(globalThis.SillyTavern.getContext());
+            assert.equal(grpOpts.globalScanDataProvided, false, 'Group chat without getCharacterCardFields must keep matchCharacter* entries conservatively');
+            groupId = null;
+
+            // APP_READY late-order re-assertion: even if another extension registers makeFirst/on in APP_READY,
+            // st-rust-accelerator's makeLast(APP_READY) restores wiHydrateHandler first and wiPrefilterHandler last
+            const lateOrder = [];
+            ev.on('app_ready', () => {
+                ev.makeFirst('worldinfo_entries_loaded', () => { lateOrder.push('competing_first'); });
+                ev.on('worldinfo_entries_loaded', () => { lateOrder.push('competing_last'); });
+            });
+            await ev.emit('app_ready');
+            characters[0].data.character_book = '__ST_RUST_STRIPPED__';
+            await ev.emit('worldinfo_entries_loaded', { globalLore: [], characterLore: [], chatLore: [], personaLore: [] });
+            assert.equal(typeof characters[0].data.character_book, 'object', 'makeFirst hydrate must still run before competing_first after app_ready');
+            assert.deepEqual(lateOrder, ['competing_first', 'competing_last']);
+
+            passed++;
+            console.log('PASS [5]: index.js Dual-Hook Split (makeFirst hydrate + makeLast prefilter), Generation Gating, FORCE_ACTIVATE, Prompt-Only Regex bypass & chatForWI verified.');
+        } finally {
+            globalThis.window = prevWin;
+            globalThis.SillyTavern = prevST;
+            globalThis.fetch = prevFetch;
+        }
+    }
+
+    console.log(`\nALL P21 UNIT/INTEGRATION TESTS PASSED (${passed}/5)!`);
 }
 
 runTests().catch((err) => {

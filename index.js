@@ -1832,57 +1832,329 @@ function resolveActiveChatKeyAndAvatar(ctx) {
     return { chatKey, activeAvatar };
 }
 
+let stModulesLoadAttempted = false;
+let stModulesLoadPromise = null;
+let cachedWorldInfoModule = null;
+let cachedRegexEngineModule = null;
+let cachedScriptModule = null;
+
+async function tryDynamicImport(paths) {
+    for (let i = 0; i < paths.length; i++) {
+        try {
+            return await import(paths[i]);
+        } catch (_) {}
+    }
+    return null;
+}
+
+async function ensureStModulesLoaded() {
+    if (stModulesLoadAttempted && cachedWorldInfoModule && cachedRegexEngineModule) {
+        return {
+            worldInfo: cachedWorldInfoModule,
+            regexEngine: cachedRegexEngineModule,
+            script: cachedScriptModule,
+        };
+    }
+    if (stModulesLoadAttempted && !stModulesLoadPromise) {
+        return {
+            worldInfo: cachedWorldInfoModule,
+            regexEngine: cachedRegexEngineModule,
+            script: cachedScriptModule,
+        };
+    }
+    if (!stModulesLoadPromise) {
+        stModulesLoadPromise = (async () => {
+            const [wi, rx, sc] = await Promise.all([
+                tryDynamicImport(['../../../world-info.js', '/scripts/world-info.js']),
+                tryDynamicImport(['../../../extensions/regex/engine.js', '/scripts/extensions/regex/engine.js']),
+                tryDynamicImport(['../../../../script.js', '/script.js']),
+            ]);
+            if (wi) cachedWorldInfoModule = wi;
+            if (rx) cachedRegexEngineModule = rx;
+            if (sc) cachedScriptModule = sc;
+            stModulesLoadAttempted = true;
+            return {
+                worldInfo: cachedWorldInfoModule,
+                regexEngine: cachedRegexEngineModule,
+                script: cachedScriptModule,
+            };
+        })().finally(() => {
+            stModulesLoadPromise = null;
+        });
+    }
+    return stModulesLoadPromise;
+}
+
+const GENERATION_WINDOW_TTL_MS = 30000;
+let activeGenerationWindow = {
+    active: false,
+    type: 'normal',
+    quietPrompt: '',
+    startedAt: 0,
+};
+let generationWindowTtlTimer = null;
+const wiExternalActivations = new Set();
+
+function clearGenerationWindow({ clearExternal = false } = {}) {
+    if (generationWindowTtlTimer !== null) {
+        clearTimeout(generationWindowTtlTimer);
+        generationWindowTtlTimer = null;
+    }
+    activeGenerationWindow = {
+        active: false,
+        type: 'normal',
+        quietPrompt: '',
+        startedAt: 0,
+    };
+    if (clearExternal) {
+        wiExternalActivations.clear();
+    }
+}
+
+function enterGenerationWindow(type, options) {
+    if (generationWindowTtlTimer !== null) {
+        clearTimeout(generationWindowTtlTimer);
+        generationWindowTtlTimer = null;
+    }
+    activeGenerationWindow = {
+        active: true,
+        type: typeof type === 'string' && type ? type : 'normal',
+        quietPrompt: options && typeof options.quiet_prompt === 'string' ? options.quiet_prompt : '',
+        startedAt: Date.now(),
+    };
+    generationWindowTtlTimer = setTimeout(() => {
+        clearGenerationWindow({ clearExternal: true });
+    }, GENERATION_WINDOW_TTL_MS);
+    if (generationWindowTtlTimer && typeof generationWindowTtlTimer.unref === 'function') {
+        generationWindowTtlTimer.unref();
+    }
+}
+
+function hasActivePromptOnlySynthesisRegex(ctx) {
+    const extSettings = (ctx && ctx.extensionSettings) || {};
+    if (Array.isArray(extSettings.disabledExtensions) && extSettings.disabledExtensions.includes('regex')) {
+        return false;
+    }
+
+    let scripts = null;
+    if (cachedRegexEngineModule && typeof cachedRegexEngineModule.getRegexScripts === 'function') {
+        try {
+            scripts = cachedRegexEngineModule.getRegexScripts({ allowedOnly: true });
+        } catch (_) {}
+    }
+
+    if (!Array.isArray(scripts)) {
+        const fallbackList = [];
+        if (Array.isArray(extSettings.regex)) fallbackList.push(...extSettings.regex);
+        if (ctx && Array.isArray(ctx.regexScripts)) fallbackList.push(...ctx.regexScripts);
+        const chars = Array.isArray(ctx?.characters) ? ctx.characters : [];
+        const chid = Number(ctx?.characterId);
+        const activeChar = Number.isInteger(chid) && chid >= 0 ? chars[chid] : null;
+        const avatar = activeChar?.avatar;
+        const scopedAllowed = !Array.isArray(extSettings.character_allowed_regex) ||
+            (avatar && extSettings.character_allowed_regex.includes(avatar));
+        const scopedScripts = activeChar?.data?.extensions?.regex_scripts;
+        if (scopedAllowed && Array.isArray(scopedScripts)) {
+            fallbackList.push(...scopedScripts);
+        }
+        scripts = fallbackList;
+    }
+
+    for (let i = 0; i < scripts.length; i++) {
+        const s = scripts[i];
+        if (!s || s.disabled) continue;
+        if (!s.promptOnly) continue;
+        if (!s.findRegex) continue;
+        if (typeof s.replaceString !== 'string' || s.replaceString.length === 0) continue;
+        if (Array.isArray(s.placement) && s.placement.length > 0) {
+            // Placements scanned by WI: USER_INPUT (1), AI_OUTPUT (2), REASONING (6)
+            const affectsChatOrReasoning = s.placement.includes(1) || s.placement.includes(2) || s.placement.includes(6);
+            if (!affectsChatOrReasoning) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 function buildWorldInfoPrefilterOptions(ctx) {
     if (!ctx || typeof ctx !== 'object') return {};
+
+    const wiMod = cachedWorldInfoModule;
+    const wiCtx = ctx.worldInfoSettings && typeof ctx.worldInfoSettings === 'object'
+        ? ctx.worldInfoSettings
+        : {};
+
+    const scanDepth = wiMod && wiMod.world_info_depth !== undefined
+        ? Number(wiMod.world_info_depth)
+        : Number(wiCtx.world_info_depth ?? ctx.world_info_depth ?? 4);
+    const caseSensitive = wiMod && wiMod.world_info_case_sensitive !== undefined
+        ? Boolean(wiMod.world_info_case_sensitive)
+        : Boolean(wiCtx.world_info_case_sensitive ?? ctx.world_info_case_sensitive ?? false);
+    const matchWholeWords = wiMod && wiMod.world_info_match_whole_words !== undefined
+        ? Boolean(wiMod.world_info_match_whole_words)
+        : Boolean(wiCtx.world_info_match_whole_words ?? ctx.world_info_match_whole_words ?? false);
+    const minActivations = wiMod && wiMod.world_info_min_activations !== undefined
+        ? Number(wiMod.world_info_min_activations)
+        : Number(wiCtx.world_info_min_activations ?? ctx.world_info_min_activations ?? 0);
+    const includeNames = wiMod && wiMod.world_info_include_names !== undefined
+        ? Boolean(wiMod.world_info_include_names)
+        : Boolean(wiCtx.world_info_include_names ?? ctx.world_info_include_names ?? true);
+    const recursive = wiMod && wiMod.world_info_recursive !== undefined
+        ? Boolean(wiMod.world_info_recursive)
+        : Boolean(wiCtx.world_info_recursive ?? ctx.world_info_recursive ?? true);
+    const maxRecursionSteps = wiMod && wiMod.world_info_max_recursion_steps !== undefined
+        ? Number(wiMod.world_info_max_recursion_steps)
+        : Number(wiCtx.world_info_max_recursion_steps ?? ctx.world_info_max_recursion_steps ?? 16);
+
+    const genType = activeGenerationWindow.active
+        ? activeGenerationWindow.type
+        : (typeof ctx.generationType === 'string' ? ctx.generationType : 'normal');
+    const isSwipe = genType === 'swipe';
+    const swipeMargin = isSwipe ? 1 : 0;
+
+    const subFn = typeof ctx.substituteParams === 'function'
+        ? ctx.substituteParams
+        : (cachedScriptModule && typeof cachedScriptModule.substituteParams === 'function'
+            ? cachedScriptModule.substituteParams
+            : undefined);
+
     const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
     const messages = [];
     for (let i = chat.length - 1; i >= 0 && messages.length < 1000; i--) {
         const m = chat[i];
-        messages.push(m && typeof m.mes === 'string' ? m.mes : '');
+        if (!m) continue;
+        if (m.is_system && !(m.extra && Array.isArray(m.extra.tool_invocations))) {
+            continue;
+        }
+        let msgText = typeof m.mes === 'string' ? m.mes : '';
+        if (i === 0 && subFn && msgText.includes('{{')) {
+            try {
+                msgText = String(subFn(msgText) ?? msgText);
+            } catch (_) {}
+        }
+        const titles = [];
+        if (m.extra && typeof m.extra.title === 'string' && m.extra.title && m.extra.append_title !== false) {
+            titles.push(m.extra.title);
+        }
+        if (m.extra && Array.isArray(m.extra.media)) {
+            for (let j = 0; j < m.extra.media.length; j++) {
+                const mediaItem = m.extra.media[j];
+                if (mediaItem && typeof mediaItem.title === 'string' && mediaItem.title && mediaItem.append_title !== false) {
+                    titles.push(mediaItem.title);
+                }
+            }
+        }
+        if (titles.length > 0) {
+            msgText = msgText ? `${msgText}\n\n${titles.join('\n\n')}` : titles.join('\n\n');
+        }
+        if (includeNames && typeof m.name === 'string' && m.name.length > 0) {
+            msgText = `${m.name}: ${msgText}`;
+        }
+        messages.push(msgText);
     }
 
-    const wi = ctx.worldInfoSettings && typeof ctx.worldInfoSettings === 'object'
-        ? ctx.worldInfoSettings
-        : {};
     const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
     const chid = Number(ctx.characterId);
     const activeChar = Number.isInteger(chid) && chid >= 0 ? chars[chid] : null;
     const charData = (activeChar && activeChar.data) || activeChar || {};
+    const isGroupChat = Boolean(ctx.groupId);
+    const isShallowActive = Boolean(activeChar && activeChar.shallow === true);
     const personaDesc = ctx.powerUserSettings && typeof ctx.powerUserSettings.persona_description === 'string'
         ? ctx.powerUserSettings.persona_description
         : '';
 
-    const globalScanData = {
-        personaDescription: personaDesc,
-        characterDescription: String(charData.description || activeChar?.description || ''),
-        characterPersonality: String(charData.personality || activeChar?.personality || ''),
-        characterDepthPrompt: String(charData.extensions?.depth_prompt?.prompt || ''),
-        scenario: String(charData.scenario || activeChar?.scenario || ''),
-        creatorNotes: String(charData.creator_notes || activeChar?.creator_notes || ''),
+    const applySub = (val) => {
+        const str = String(val || '');
+        if (!str || !subFn || !str.includes('{{')) return str;
+        try {
+            return String(subFn(str) ?? str);
+        } catch (_) {
+            return str;
+        }
     };
 
+    let cardFields = null;
+    const getCardFieldsFn = typeof ctx.getCharacterCardFields === 'function'
+        ? ctx.getCharacterCardFields
+        : (cachedScriptModule && typeof cachedScriptModule.getCharacterCardFields === 'function'
+            ? cachedScriptModule.getCharacterCardFields
+            : null);
+    if (getCardFieldsFn && !isShallowActive) {
+        try {
+            cardFields = getCardFieldsFn();
+        } catch (_) {
+            cardFields = null;
+        }
+    }
+
+    const globalScanData = cardFields
+        ? {
+            personaDescription: String(cardFields.persona || ''),
+            characterDescription: String(cardFields.description || ''),
+            characterPersonality: String(cardFields.personality || ''),
+            characterDepthPrompt: String(cardFields.charDepthPrompt || ''),
+            scenario: String(cardFields.scenario || ''),
+            creatorNotes: String(cardFields.creatorNotes || ''),
+        }
+        : {
+            personaDescription: applySub(personaDesc),
+            characterDescription: applySub(charData.description || activeChar?.description || ''),
+            characterPersonality: applySub(charData.personality || activeChar?.personality || ''),
+            characterDepthPrompt: applySub(charData.extensions?.depth_prompt?.prompt || ''),
+            scenario: applySub(ctx.chatMetadata?.scenario || charData.scenario || activeChar?.scenario || ''),
+            creatorNotes: applySub(charData.creator_notes || activeChar?.creator_notes || ''),
+        };
+
+    const globalScanDataProvided = cardFields
+        ? !isShallowActive
+        : Boolean(!isGroupChat && !isShallowActive && (activeChar || personaDesc));
+
     const injectBuffer = [];
+    let hasQuietPromptInExt = false;
     if (ctx.extensionPrompts && typeof ctx.extensionPrompts === 'object') {
         for (const k of Object.keys(ctx.extensionPrompts)) {
             const p = ctx.extensionPrompts[k];
             if (p && p.scan && typeof p.value === 'string' && p.value) {
                 injectBuffer.push(p.value);
+                if (k === 'QUIET_PROMPT' || k === 'quiet_prompt') {
+                    hasQuietPromptInExt = true;
+                }
             }
         }
     }
+    const rawQuietPrompt = activeGenerationWindow.active && activeGenerationWindow.quietPrompt
+        ? activeGenerationWindow.quietPrompt
+        : (typeof ctx.quiet_prompt === 'string' ? ctx.quiet_prompt : '');
+    const quietPrompt = rawQuietPrompt ? applySub(rawQuietPrompt) : '';
+    if (quietPrompt && !hasQuietPromptInExt && !injectBuffer.includes(quietPrompt)) {
+        injectBuffer.push(quietPrompt);
+    }
 
+    let macroStamp = `${ctx.name1 || ''}|${ctx.name2 || ''}|${ctx.characterId ?? ''}|${ctx.chatId ?? ''}`;
+    if (subFn) {
+        try {
+            macroStamp += `|${subFn('{{user}}|{{char}}')}`;
+        } catch (_) {}
+    }
+
+    const resolvedDepth = Number.isFinite(scanDepth) ? scanDepth : 4;
     return {
         messages,
-        scanDepth: wi.world_info_depth ?? ctx.world_info_depth ?? 4,
-        recursive: wi.world_info_recursive ?? ctx.world_info_recursive ?? true,
-        maxRecursionSteps: wi.world_info_max_recursion_steps ?? ctx.world_info_max_recursion_steps ?? 16,
-        caseSensitive: wi.world_info_case_sensitive ?? ctx.world_info_case_sensitive ?? false,
-        matchWholeWords: wi.world_info_match_whole_words ?? ctx.world_info_match_whole_words ?? false,
-        minActivations: wi.world_info_min_activations ?? ctx.world_info_min_activations ?? 0,
-        substituteParams: typeof ctx.substituteParams === 'function' ? ctx.substituteParams : undefined,
+        scanDepth: resolvedDepth + swipeMargin,
+        perEntryScanDepthMargin: swipeMargin,
+        isSwipe,
+        recursive,
+        maxRecursionSteps: Number.isFinite(maxRecursionSteps) ? maxRecursionSteps : 16,
+        caseSensitive,
+        matchWholeWords,
+        minActivations: Number.isFinite(minActivations) ? minActivations : 0,
+        includeNames,
+        substituteParams: subFn,
+        macroStamp,
         globalScanData,
-        globalScanDataProvided: Boolean(activeChar || personaDesc),
+        globalScanDataProvided,
         injectBuffer,
+        hasPromptOnlyRegex: hasActivePromptOnlySynthesisRegex(ctx),
     };
 }
 
@@ -1890,12 +2162,14 @@ function installEventSourceHooks(explicitEv = null) {
     installPointerPrehydrate();
     installExtensionReadHooks();
     tokenCacheGuard.installJQueryHook();
+    ensureStModulesLoaded().catch(() => {});
     try {
         const ctx = getActiveStContext();
         const ev = explicitEv || (ctx && (ctx.eventSource || (typeof window !== 'undefined' && window.eventSource)));
         if (!ev || typeof ev.on !== 'function' || hookedEventSources.has(ev)) return;
 
         hookedEventSources.add(ev);
+        clearGenerationWindow({ clearExternal: true });
 
         const subscribeFirst = (eventName, listener) => {
             if (typeof ev.makeFirst === 'function') {
@@ -1905,27 +2179,95 @@ function installEventSourceHooks(explicitEv = null) {
             }
         };
 
+        const subscribeLast = (eventName, listener) => {
+            if (typeof ev.makeLast === 'function') {
+                ev.makeLast(eventName, listener);
+            } else {
+                ev.on(eventName, listener);
+            }
+        };
+
         const wiLoadedEvent = (ctx && ctx.eventTypes && ctx.eventTypes.WORLDINFO_ENTRIES_LOADED) || 'worldinfo_entries_loaded';
+        const wiForceActivateEvent = (ctx && ctx.eventTypes && ctx.eventTypes.WORLDINFO_FORCE_ACTIVATE) || 'worldinfo_force_activate';
+        const wiScanDoneEvent = (ctx && ctx.eventTypes && ctx.eventTypes.WORLDINFO_SCAN_DONE) || 'worldinfo_scan_done';
         const chatChangedEvent = (ctx && ctx.eventTypes && ctx.eventTypes.CHAT_CHANGED) || 'chat_id_changed';
         const chatLoadedEvent = (ctx && ctx.eventTypes && ctx.eventTypes.CHAT_LOADED) || 'chatLoaded';
         const charEditorEvent = (ctx && ctx.eventTypes && ctx.eventTypes.CHARACTER_EDITOR_OPENED) || 'character_editor_opened';
         const generationStartedEvent = (ctx && ctx.eventTypes && ctx.eventTypes.GENERATION_STARTED) || 'generation_started';
+        const generationEndedEvent = (ctx && ctx.eventTypes && ctx.eventTypes.GENERATION_ENDED) || 'generation_ended';
+        const generationStoppedEvent = (ctx && ctx.eventTypes && ctx.eventTypes.GENERATION_STOPPED) || 'generation_stopped';
         const generationAfterCommandsEvent = (ctx && ctx.eventTypes && ctx.eventTypes.GENERATION_AFTER_COMMANDS) || 'GENERATION_AFTER_COMMANDS';
         const chatCompletionPromptReadyEvent = (ctx && ctx.eventTypes && ctx.eventTypes.CHAT_COMPLETION_PROMPT_READY) || 'chat_completion_prompt_ready';
+        const appReadyEvent = (ctx && ctx.eventTypes && ctx.eventTypes.APP_READY) || 'app_ready';
 
-        subscribeFirst(wiLoadedEvent, async (payload) => {
+        // Listener 1 (makeFirst): Hydrate character_book BEFORE all downstream listeners (D23).
+        const wiHydrateHandler = async () => {
             await ensureCurrentSelectionHydrated();
+        };
+
+        // Listener 2 (makeLast): Run Active Pre-Filter AFTER ST-Prompt-template & st-multiverse-hypervisor.
+        const wiPrefilterHandler = async (payload) => {
+            if (!isInterceptorEnabled) return;
+            await ensureStModulesLoaded().catch(() => {});
             const activeCtx = getActiveStContext();
             const preOpts = buildWorldInfoPrefilterOptions(activeCtx);
-            if (Array.isArray(preOpts.messages) && preOpts.messages.length > 0) {
-                worldbookFastScanner.prefilterLoadedEntries(payload, preOpts);
+
+            const canMutate =
+                activeGenerationWindow.active &&
+                Number(preOpts.minActivations || 0) <= 0 &&
+                !preOpts.hasPromptOnlyRegex &&
+                Array.isArray(preOpts.messages) &&
+                preOpts.messages.length > 0;
+
+            if (canMutate) {
+                worldbookFastScanner.prefilterLoadedEntries(payload, {
+                    ...preOpts,
+                    externalActivations: wiExternalActivations,
+                });
             } else {
-                worldbookFastScanner.warmFromLoadedEvent(payload);
+                worldbookFastScanner.warmFromLoadedEvent(payload, {
+                    caseSensitive: preOpts.caseSensitive,
+                    matchWholeWords: preOpts.matchWholeWords,
+                    substituteParams: preOpts.substituteParams,
+                    macroStamp: preOpts.macroStamp,
+                });
+            }
+        };
+
+        subscribeFirst(wiLoadedEvent, wiHydrateHandler);
+        subscribeLast(wiLoadedEvent, wiPrefilterHandler);
+
+        ev.on(wiForceActivateEvent, (entries) => {
+            const list = Array.isArray(entries) ? entries : (entries ? [entries] : []);
+            for (let i = 0; i < list.length; i++) {
+                const entry = list[i];
+                if (entry && entry.world !== undefined && entry.uid !== undefined) {
+                    wiExternalActivations.add(`${entry.world}.${entry.uid}`);
+                }
             }
         });
 
-        subscribeFirst(generationStartedEvent, async () => {
+        ev.on(wiScanDoneEvent, (args) => {
+            if (!args || !args.state || !args.state.next) {
+                clearGenerationWindow({ clearExternal: true });
+            }
+        });
+
+        subscribeFirst(generationStartedEvent, async (type, options, dryRun) => {
+            if (dryRun === true) {
+                clearGenerationWindow({ clearExternal: false });
+            } else {
+                enterGenerationWindow(type, options);
+            }
             await prehydrateGenerationContext().catch(() => false);
+        });
+
+        ev.on(generationEndedEvent, () => {
+            clearGenerationWindow({ clearExternal: true });
+        });
+
+        ev.on(generationStoppedEvent, () => {
+            clearGenerationWindow({ clearExternal: true });
         });
 
         subscribeFirst(generationAfterCommandsEvent, async () => {
@@ -1949,6 +2291,7 @@ function installEventSourceHooks(explicitEv = null) {
         };
 
         subscribeFirst(chatChangedEvent, async () => {
+            clearGenerationWindow({ clearExternal: true });
             installExtensionReadHooks();
             const activeCtx = getActiveStContext();
             const { chatKey, activeAvatar } = resolveActiveChatKeyAndAvatar(activeCtx);
@@ -1992,7 +2335,14 @@ function installEventSourceHooks(explicitEv = null) {
             pruneCharactersInMemory();
             updateTelemetryUI();
         });
-        ev.on('app_ready', () => {
+        subscribeLast(appReadyEvent, () => {
+            ensureStModulesLoaded().catch(() => {});
+            if (typeof ev.makeFirst === 'function') {
+                ev.makeFirst(wiLoadedEvent, wiHydrateHandler);
+            }
+            if (typeof ev.makeLast === 'function') {
+                ev.makeLast(wiLoadedEvent, wiPrefilterHandler);
+            }
             installExtensionReadHooks();
             tokenCacheGuard.installJQueryHook();
             pruneCharactersInMemory();
@@ -2257,6 +2607,8 @@ export {
     CanvasThrottler,
     warmActiveChatColdReads,
     prehydrateGenerationContext,
+    buildWorldInfoPrefilterOptions,
+    hasActivePromptOnlySynthesisRegex,
     installExtensionReadHooks,
     probeDualGearStatus,
     getDualGearState,

@@ -27,6 +27,8 @@ export const SCAN_STATE = Object.freeze({
 
 export const DEFAULT_SCAN_DEPTH = 4;
 export const MAX_SCAN_DEPTH = 1000;
+export const KNOWN_DECORATORS = Object.freeze(['@@activate', '@@dont_activate']);
+export const LOADED_BUCKET_ORDER = Object.freeze(['globalLore', 'characterLore', 'chatLore', 'personaLore']);
 
 const UNICODE_WORD_CHAR_RE = /[\p{L}\p{M}\p{N}_]/u;
 const ASCII_WORD_CHAR_RE = /[A-Za-z0-9_]/;
@@ -355,8 +357,24 @@ function normalizeWorldbookEntries(worldbookOrEntries) {
     return [];
 }
 
+function isKnownDecoratorLine(data) {
+    if (typeof data !== 'string') return false;
+    let d = data;
+    if (d.startsWith('@@@')) {
+        d = d.substring(1);
+    }
+    for (let i = 0; i < KNOWN_DECORATORS.length; i++) {
+        if (d.startsWith(KNOWN_DECORATORS[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
- * Parses `@@decorator` lines inside entry content, matching SillyTavern `parseDecorators`.
+ * Parses `@@decorator` lines inside entry content, matching SillyTavern `parseDecorators`
+ * (`public/scripts/world-info.js:100, 4540-4586`), including `fallbacked` promotion of
+ * `@@@activate` / `@@@dont_activate` when preceded by unknown extended decorators.
  *
  * @param {string} content
  * @returns {[string[], string]}
@@ -365,19 +383,254 @@ export function parseDecorators(content) {
     if (typeof content !== 'string' || !content.startsWith('@@')) {
         return [[], content || ''];
     }
+    let newContent = content;
+    const splited = content.split(/\r?\n/);
     const decorators = [];
-    const lines = content.split(/\r?\n/);
-    let bodyStart = 0;
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
+    let fallbacked = false;
+
+    for (let i = 0; i < splited.length; i++) {
+        const line = splited[i];
         if (line.startsWith('@@')) {
-            decorators.push(line.trim());
-            bodyStart = i + 1;
+            if (line.startsWith('@@@') && !fallbacked) {
+                continue;
+            }
+            if (isKnownDecoratorLine(line)) {
+                decorators.push(line.startsWith('@@@') ? line.substring(1) : line);
+                fallbacked = false;
+            } else {
+                fallbacked = true;
+            }
         } else {
+            newContent = splited.slice(i).join('\n');
             break;
         }
     }
-    return [decorators, lines.slice(bodyStart).join('\n')];
+    return [decorators, newContent];
+}
+
+function hasUnhandledExtendedOrTemplateSyntax(entry, decorators) {
+    if (!entry) return false;
+    const content = typeof entry.content === 'string' ? entry.content : '';
+    if (content.includes('<%')) return true;
+
+    if (content.startsWith('@@')) {
+        const lines = content.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            if (!line.startsWith('@@')) break;
+            if (!isKnownDecoratorLine(line)) {
+                return true;
+            }
+        }
+    }
+
+    if (Array.isArray(decorators)) {
+        for (let i = 0; i < decorators.length; i++) {
+            const d = decorators[i];
+            if (typeof d === 'string' && d.startsWith('@@') && !isKnownDecoratorLine(d)) {
+                return true;
+            }
+        }
+    }
+
+    const rawPrimary = Array.isArray(entry.key) ? entry.key : (Array.isArray(entry.keys) ? entry.keys : []);
+    for (let i = 0; i < rawPrimary.length; i++) {
+        if (typeof rawPrimary[i] === 'string' && rawPrimary[i].includes('<%')) return true;
+    }
+
+    const rawSecondary = Array.isArray(entry.keysecondary)
+        ? entry.keysecondary
+        : (Array.isArray(entry.secondary_keys) ? entry.secondary_keys : []);
+    for (let i = 0; i < rawSecondary.length; i++) {
+        if (typeof rawSecondary[i] === 'string' && rawSecondary[i].includes('<%')) return true;
+    }
+
+    return false;
+}
+
+function isEntryExternallyActivated(world, uid, externalActivations) {
+    if (!externalActivations) return false;
+    const w = world !== undefined && world !== null ? String(world) : '';
+    const u = uid !== undefined && uid !== null ? String(uid) : '';
+    if (!u) return false;
+    const fullKey = `${w}.${u}`;
+
+    if (externalActivations instanceof Map || externalActivations instanceof Set) {
+        if (externalActivations.has(fullKey)) return true;
+        if (!w && externalActivations.has(`undefined.${u}`)) return true;
+        for (const item of externalActivations) {
+            const val = Array.isArray(item) ? item[1] : item;
+            if (val && typeof val === 'object') {
+                if (String(val.uid) === u && String(val.world ?? '') === w) return true;
+            }
+        }
+        return false;
+    }
+    if (Array.isArray(externalActivations)) {
+        for (let i = 0; i < externalActivations.length; i++) {
+            const item = externalActivations[i];
+            if (typeof item === 'string' && item === fullKey) return true;
+            if (item && typeof item === 'object') {
+                if (String(item.uid) === u && String(item.world ?? '') === w) return true;
+            }
+        }
+    }
+    return false;
+}
+
+function computeEntriesFingerprint(entries, substituteParams) {
+    let h1 = 0x811c9dc5 | 0;
+    let h2 = 0x9e3779b9 | 0;
+    let mh1 = 0x811c9dc5 | 0;
+    let mh2 = 0x9e3779b9 | 0;
+    let totalKeyChars = 0;
+    let disabledCount = 0;
+    const hasSubFn = typeof substituteParams === 'function';
+
+    const mixNum = (n) => {
+        const v = Number.isFinite(n) ? (n | 0) : 0;
+        h1 = Math.imul(h1 ^ v, 0x01000193);
+        h2 = Math.imul(h2 ^ ((v >>> 16) ^ v), 0x85ebca6b);
+    };
+
+    const mixStr = (s) => {
+        if (typeof s !== 'string' || s.length === 0) {
+            h1 = Math.imul(h1 ^ 0x5f, 0x01000193);
+            h2 = Math.imul(h2 ^ 0xa3, 0x85ebca6b);
+            return;
+        }
+        const len = s.length;
+        h1 = Math.imul(h1 ^ len, 0x01000193);
+        for (let j = 0; j < len; j++) {
+            const ch = s.charCodeAt(j);
+            h1 = Math.imul(h1 ^ ch, 0x01000193);
+            h2 = Math.imul(h2 ^ (ch + j), 0x85ebca6b);
+        }
+        h1 = Math.imul(h1 ^ 0x1d, 0x01000193);
+    };
+
+    const mixMacroStr = (s) => {
+        if (typeof s !== 'string' || s.length === 0) {
+            mh1 = Math.imul(mh1 ^ 0x3b, 0x01000193);
+            mh2 = Math.imul(mh2 ^ 0x71, 0x85ebca6b);
+            return;
+        }
+        const len = s.length;
+        mh1 = Math.imul(mh1 ^ len, 0x01000193);
+        for (let j = 0; j < len; j++) {
+            const ch = s.charCodeAt(j);
+            mh1 = Math.imul(mh1 ^ ch, 0x01000193);
+            mh2 = Math.imul(mh2 ^ (ch + j), 0x85ebca6b);
+        }
+        mh1 = Math.imul(mh1 ^ 0x1e, 0x01000193);
+    };
+
+    mixNum(entries.length);
+    for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (!e) {
+            mixNum(-1);
+            continue;
+        }
+        const dis = (e.disable || e.enabled === false) ? 1 : 0;
+        if (dis) disabledCount++;
+
+        const scanMask = computeScanFieldMask(e);
+        const selFlag = e.selective === undefined ? 2 : (e.selective ? 1 : 0);
+        const rawCs = e.caseSensitive ?? e.case_sensitive ?? e.extensions?.case_sensitive;
+        const csFlag = rawCs === undefined || rawCs === null ? 2 : (rawCs ? 1 : 0);
+        const rawMw = e.matchWholeWords ?? e.match_whole_words ?? e.extensions?.match_whole_words;
+        const mwFlag = rawMw === undefined || rawMw === null ? 2 : (rawMw ? 1 : 0);
+        const vecFlag = (e.vectorized || (e.extensions && e.extensions.vectorized)) ? 1 : 0;
+        const probFlag = (e.useProbability ?? e.extensions?.useProbability) ? 1 : 0;
+        const exRecFlag = (e.excludeRecursion ?? e.extensions?.exclude_recursion) ? 1 : 0;
+        const prevRecFlag = (e.preventRecursion ?? e.extensions?.prevent_recursion) ? 1 : 0;
+        const constFlag = e.constant ? 1 : 0;
+        const selLogic = Number(e.selectiveLogic ?? e.extensions?.selectiveLogic ?? 0) & 0x7;
+
+        const packedFlags =
+            dis |
+            (constFlag << 1) |
+            (selFlag << 2) |
+            (selLogic << 4) |
+            (vecFlag << 7) |
+            (probFlag << 8) |
+            (csFlag << 9) |
+            (mwFlag << 11) |
+            (exRecFlag << 13) |
+            (prevRecFlag << 14) |
+            (scanMask << 15);
+        mixNum(packedFlags);
+
+        const rawUid = e.uid !== undefined ? e.uid : (e.id !== undefined ? e.id : i);
+        mixStr(String(rawUid));
+        mixStr(typeof e.world === 'string' ? e.world : '');
+        const rawProb = e.probability ?? e.extensions?.probability;
+        mixNum(rawProb !== undefined ? Math.round(Number(rawProb) * 100) : 10000);
+        mixNum(e.scanDepth !== undefined && e.scanDepth !== null ? Number(e.scanDepth) : (e.extensions?.scan_depth !== undefined && e.extensions?.scan_depth !== null ? Number(e.extensions.scan_depth) : -9999));
+        const rawDelayRec = e.delayUntilRecursion ?? e.extensions?.delay_until_recursion;
+        mixNum(rawDelayRec === true ? 1 : (Number(rawDelayRec) || 0));
+        mixNum(e.depth !== undefined && e.depth !== null ? Number(e.depth) : (e.extensions?.depth !== undefined && e.extensions?.depth !== null ? Number(e.extensions.depth) : -9999));
+        mixNum(Number(e.sticky ?? e.extensions?.sticky ?? 0));
+        mixNum(Number(e.cooldown ?? e.extensions?.cooldown ?? 0));
+        mixNum(Number(e.delay ?? e.extensions?.delay ?? 0));
+
+        const contentStr = typeof e.content === 'string' ? e.content : '';
+        mixStr(contentStr);
+        const decs = Array.isArray(e.decorators) ? e.decorators : parseDecorators(contentStr)[0];
+        mixNum(decs.length);
+        for (let d = 0; d < decs.length; d++) {
+            mixStr(String(decs[d]));
+        }
+
+        const ks = Array.isArray(e.key) ? e.key : (Array.isArray(e.keys) ? e.keys : []);
+        const sks = Array.isArray(e.keysecondary)
+            ? e.keysecondary
+            : (Array.isArray(e.secondary_keys) ? e.secondary_keys : []);
+
+        mixNum(ks.length);
+        for (let k = 0; k < ks.length; k++) {
+            const rawK = typeof ks[k] === 'string' ? ks[k] : '';
+            totalKeyChars += rawK.length;
+            mixStr(rawK);
+            if (hasSubFn && rawK) {
+                try {
+                    mixMacroStr(String(substituteParams(rawK) ?? ''));
+                } catch (_) {
+                    mixMacroStr(rawK);
+                }
+            }
+        }
+
+        mixNum(sks.length);
+        for (let k = 0; k < sks.length; k++) {
+            const rawSk = typeof sks[k] === 'string' ? sks[k] : '';
+            totalKeyChars += rawSk.length;
+            mixStr(rawSk);
+            if (hasSubFn && rawSk) {
+                try {
+                    mixMacroStr(String(substituteParams(rawSk) ?? ''));
+                } catch (_) {
+                    mixMacroStr(rawSk);
+                }
+            }
+        }
+
+        if (hasSubFn && !e.preventRecursion && contentStr.includes('{{')) {
+            try {
+                mixMacroStr(String(substituteParams(contentStr) ?? ''));
+            } catch (_) {
+                mixMacroStr(contentStr);
+            }
+        }
+    }
+
+    return {
+        fp: `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`,
+        macroFp: hasSubFn ? `${(mh1 >>> 0).toString(36)}_${(mh2 >>> 0).toString(36)}` : '',
+        disabledCount,
+        totalKeyChars,
+    };
 }
 
 /**
@@ -388,12 +641,13 @@ export function parseDecorators(content) {
  */
 function computeScanFieldMask(entry) {
     let mask = 0;
-    if (entry.matchPersonaDescription) mask |= 1;
-    if (entry.matchCharacterDescription) mask |= 2;
-    if (entry.matchCharacterPersonality) mask |= 4;
-    if (entry.matchCharacterDepthPrompt) mask |= 8;
-    if (entry.matchScenario) mask |= 16;
-    if (entry.matchCreatorNotes) mask |= 32;
+    const ext = entry.extensions;
+    if (entry.matchPersonaDescription ?? ext?.match_persona_description) mask |= 1;
+    if (entry.matchCharacterDescription ?? ext?.match_character_description) mask |= 2;
+    if (entry.matchCharacterPersonality ?? ext?.match_character_personality) mask |= 4;
+    if (entry.matchCharacterDepthPrompt ?? ext?.match_character_depth_prompt) mask |= 8;
+    if (entry.matchScenario ?? ext?.match_scenario) mask |= 16;
+    if (entry.matchCreatorNotes ?? ext?.match_creator_notes) mask |= 32;
     return mask;
 }
 
@@ -446,7 +700,14 @@ export class WorldbookFastScanner {
         const wordBoundaryMode = options.wordBoundaryMode === 'ascii' ? 'ascii' : this.wordBoundaryMode;
         const wordCharRe = wordBoundaryMode === 'ascii' ? ASCII_WORD_CHAR_RE : UNICODE_WORD_CHAR_RE;
         const substituteParams = typeof options.substituteParams === 'function' ? options.substituteParams : (s) => s;
-        const macroStamp = String(options.macroStamp ?? '');
+
+        let macroStamp = String(options.macroStamp ?? '');
+        if (options.cacheKey && !options._macroStampComputed && typeof options.substituteParams === 'function') {
+            const { macroFp } = computeEntriesFingerprint(rawEntries, options.substituteParams);
+            if (macroFp) {
+                macroStamp = macroStamp ? `${macroStamp}|${macroFp}` : macroFp;
+            }
+        }
         const cacheKey = options.cacheKey
             ? `${options.cacheKey}|cs=${defaultCaseSensitive ? 1 : 0}|mw=${defaultMatchWholeWords ? 1 : 0}|wb=${wordBoundaryMode}|m=${macroStamp}`
             : null;
@@ -543,8 +804,8 @@ export class WorldbookFastScanner {
                 ? entry.keysecondary
                 : (Array.isArray(entry.secondary_keys) ? entry.secondary_keys : []);
 
-            const entryCase = entry.caseSensitive ?? entry.case_sensitive ?? defaultCaseSensitive;
-            const entryWhole = entry.matchWholeWords ?? entry.match_whole_words ?? defaultMatchWholeWords;
+            const entryCase = entry.caseSensitive ?? entry.case_sensitive ?? entry.extensions?.case_sensitive ?? defaultCaseSensitive;
+            const entryWhole = entry.matchWholeWords ?? entry.match_whole_words ?? entry.extensions?.match_whole_words ?? defaultMatchWholeWords;
             const primary = compileKeyList(rawPrimaryKeys, entryCase, entryWhole);
             const hasSecondary = Boolean(
                 (entry.selective !== undefined ? entry.selective : rawSecondaryKeys.length > 0) &&
@@ -554,22 +815,44 @@ export class WorldbookFastScanner {
                 ? compileKeyList(rawSecondaryKeys, entryCase, entryWhole)
                 : [];
 
+            const rawContent = typeof entry.content === 'string' ? entry.content : '';
+            const [parsedDecorators, bodyContent] = parseDecorators(rawContent);
             const decorators = Array.isArray(entry.decorators)
                 ? entry.decorators
-                : parseDecorators(entry.content || '')[0];
+                : parsedDecorators;
             const resolvedUid = entry.uid !== undefined
                 ? entry.uid
                 : (entry.id !== undefined ? entry.id : i);
+            const preventRecursion = Boolean(entry.preventRecursion ?? entry.extensions?.prevent_recursion);
+            let recurseBody = '';
+            if (!preventRecursion && bodyContent) {
+                recurseBody = typeof options.substituteParams === 'function'
+                    ? String(substituteParams(bodyContent) ?? '')
+                    : bodyContent;
+            }
+            const rawDelay = entry.delayUntilRecursion ?? entry.extensions?.delay_until_recursion;
+            const delayUntilRecursion = rawDelay === true ? 1 : (Number(rawDelay) || 0);
 
             compiledEntries.push({
                 index: i,
                 uid: resolvedUid,
-                entry,
+                world: typeof entry.world === 'string' ? entry.world : '',
                 decorators,
-                scanDepth: entry.scanDepth ?? entry.extensions?.depth ?? null,
+                scanDepth: entry.scanDepth ?? entry.extensions?.scan_depth ?? null,
                 scanMask: computeScanFieldMask(entry),
                 constant: Boolean(entry.constant),
-                selectiveLogic: entry.selectiveLogic ?? WORLD_INFO_LOGIC.AND_ANY,
+                selectiveLogic: entry.selectiveLogic ?? entry.extensions?.selectiveLogic ?? WORLD_INFO_LOGIC.AND_ANY,
+                delayUntilRecursion,
+                excludeRecursion: Boolean(entry.excludeRecursion ?? entry.extensions?.exclude_recursion),
+                preventRecursion,
+                vectorized: Boolean(entry.vectorized || (entry.extensions && entry.extensions.vectorized)),
+                sticky: Number(entry.sticky ?? entry.extensions?.sticky ?? 0),
+                cooldown: Number(entry.cooldown ?? entry.extensions?.cooldown ?? 0),
+                delay: Number(entry.delay ?? entry.extensions?.delay ?? 0),
+                useProbability: Boolean(entry.useProbability ?? entry.extensions?.useProbability),
+                probability: (entry.probability ?? entry.extensions?.probability) !== undefined ? Number(entry.probability ?? entry.extensions?.probability) : 100,
+                hasTemplateOrExtendedSyntax: hasUnhandledExtendedOrTemplateSyntax(entry, decorators),
+                recurseBody,
                 hasPrimaryKeys: rawPrimaryKeys.length > 0,
                 primary,
                 hasSecondaryKeys: hasSecondary,
@@ -617,6 +900,7 @@ export class WorldbookFastScanner {
 
     /**
      * Pre-warms compilation cache from `WORLDINFO_ENTRIES_LOADED` event payload.
+     * Flattens in deterministic order `(globalLore, characterLore, chatLore, personaLore)`.
      *
      * @param {Object} eventPayload
      * @param {Object} [options]
@@ -624,38 +908,31 @@ export class WorldbookFastScanner {
      */
     warmFromLoadedEvent(eventPayload, options = {}) {
         if (!eventPayload || typeof eventPayload !== 'object') return null;
-        const all = [
-            ...(Array.isArray(eventPayload.chatLore) ? eventPayload.chatLore : []),
-            ...(Array.isArray(eventPayload.personaLore) ? eventPayload.personaLore : []),
-            ...(Array.isArray(eventPayload.globalLore) ? eventPayload.globalLore : []),
-            ...(Array.isArray(eventPayload.characterLore) ? eventPayload.characterLore : []),
-        ];
+        const all = [];
+        for (let b = 0; b < LOADED_BUCKET_ORDER.length; b++) {
+            const arr = eventPayload[LOADED_BUCKET_ORDER[b]];
+            if (Array.isArray(arr) && arr.length > 0) {
+                for (let i = 0; i < arr.length; i++) {
+                    all.push(arr[i]);
+                }
+            }
+        }
         if (all.length === 0) return null;
 
-        let fp = 0x811c9dc5 ^ all.length;
-        let totalKeyChars = 0;
-        let disabledCount = 0;
-        const mixStr = (s) => {
-            if (!s) return;
-            totalKeyChars += s.length;
-            for (let j = 0; j < s.length; j++) {
-                fp = Math.imul(fp ^ s.charCodeAt(j), 0x01000193);
-            }
-        };
-        for (let i = 0; i < all.length; i++) {
-            const e = all[i];
-            if (!e) continue;
-            const dis = (e.disable || e.enabled === false) ? 1 : 0;
-            if (dis) disabledCount++;
-            fp = Math.imul(fp ^ ((dis << 4) | (e.constant ? 8 : 0) | (e.selectiveLogic ?? 0)), 0x01000193);
-            const ks = Array.isArray(e.key) ? e.key : (Array.isArray(e.keys) ? e.keys : []);
-            const sks = Array.isArray(e.keysecondary) ? e.keysecondary : (Array.isArray(e.secondary_keys) ? e.secondary_keys : []);
-            for (let k = 0; k < ks.length; k++) mixStr(ks[k]);
-            for (let k = 0; k < sks.length; k++) mixStr(sks[k]);
-        }
+        const subFn = typeof options.substituteParams === 'function' ? options.substituteParams : null;
+        const { fp, macroFp, disabledCount, totalKeyChars } = computeEntriesFingerprint(all, subFn);
+        const cacheKey = `loaded:${all.length}:${disabledCount}:${totalKeyChars}:${fp}`;
+        const baseMacroStamp = String(options.macroStamp ?? '');
+        const combinedMacroStamp = macroFp
+            ? (baseMacroStamp ? `${baseMacroStamp}|${macroFp}` : macroFp)
+            : baseMacroStamp;
 
-        const cacheKey = `loaded:${all.length}:${disabledCount}:${totalKeyChars}:${(fp >>> 0).toString(36)}:${all[0]?.world || ''}:${all[all.length - 1]?.uid ?? ''}`;
-        return this.compile(all, { ...options, cacheKey });
+        return this.compile(all, {
+            ...options,
+            cacheKey,
+            macroStamp: combinedMacroStamp,
+            _macroStampComputed: true,
+        });
     }
 
     /**
@@ -665,7 +942,7 @@ export class WorldbookFastScanner {
      * @param {string} haystack
      * @param {Object} [compiled]
      * @param {Object} [options]
-     * @returns {Array<{ uid: string|number, entry: Object, matchedKey: string }>}
+     * @returns {Array<{ index: number, uid: string|number, world: string, matchedKey: string }>}
      */
     scanText(haystack, compiled = this.latestCompiled, options = {}) {
         if (!compiled || typeof haystack !== 'string' || !haystack.length) return [];
@@ -714,7 +991,7 @@ export class WorldbookFastScanner {
             const item = entries[i];
             if (item.constant) {
                 if (includeConstant) {
-                    matches.push({ uid: item.uid, entry: item.entry, matchedKey: '__constant__' });
+                    matches.push({ index: item.index, uid: item.uid, world: item.world, matchedKey: '__constant__' });
                 }
                 continue;
             }
@@ -742,7 +1019,7 @@ export class WorldbookFastScanner {
                 continue;
             }
 
-            matches.push({ uid: item.uid, entry: item.entry, matchedKey: primaryHit });
+            matches.push({ index: item.index, uid: item.uid, world: item.world, matchedKey: primaryHit });
         }
 
         const elapsed = performance.now() - t0;
@@ -770,6 +1047,9 @@ export class WorldbookFastScanner {
         const defaultDepth = Number.isFinite(Number(options.scanDepth))
             ? Number(options.scanDepth)
             : DEFAULT_SCAN_DEPTH;
+        const perEntryScanDepthMargin = Number.isFinite(Number(options.perEntryScanDepthMargin))
+            ? Math.max(0, Number(options.perEntryScanDepthMargin))
+            : 0;
         const globalScanData = options.globalScanData || {};
         const scanState = options.scanState ?? SCAN_STATE.INITIAL;
         const recursive = Boolean(options.recursive ?? false);
@@ -786,31 +1066,38 @@ export class WorldbookFastScanner {
             }
         }
 
-        const buildBufferSlice = (entry) => {
-            let depth = entry.scanDepth ?? defaultDepth;
+        const buildBufferSlice = (item) => {
+            let depth;
+            if (item.scanDepth !== null && item.scanDepth !== undefined) {
+                const rawEntryDepth = Number(item.scanDepth);
+                depth = rawEntryDepth > 0 ? rawEntryDepth + perEntryScanDepthMargin : rawEntryDepth;
+            } else {
+                depth = defaultDepth;
+            }
             if (depth <= startDepth || depth < 0) return '';
             if (depth > MAX_SCAN_DEPTH) depth = MAX_SCAN_DEPTH;
 
             const MATCHER = '\x01';
             const JOINER = '\n' + MATCHER;
             let result = MATCHER + depthBuffer.slice(startDepth, depth).join(JOINER);
+            const mask = item.scanMask || 0;
 
-            if (entry.matchPersonaDescription && globalScanData.personaDescription) {
+            if ((mask & 1) && globalScanData.personaDescription) {
                 result += JOINER + globalScanData.personaDescription;
             }
-            if (entry.matchCharacterDescription && globalScanData.characterDescription) {
+            if ((mask & 2) && globalScanData.characterDescription) {
                 result += JOINER + globalScanData.characterDescription;
             }
-            if (entry.matchCharacterPersonality && globalScanData.characterPersonality) {
+            if ((mask & 4) && globalScanData.characterPersonality) {
                 result += JOINER + globalScanData.characterPersonality;
             }
-            if (entry.matchCharacterDepthPrompt && globalScanData.characterDepthPrompt) {
+            if ((mask & 8) && globalScanData.characterDepthPrompt) {
                 result += JOINER + globalScanData.characterDepthPrompt;
             }
-            if (entry.matchScenario && globalScanData.scenario) {
+            if ((mask & 16) && globalScanData.scenario) {
                 result += JOINER + globalScanData.scenario;
             }
-            if (entry.matchCreatorNotes && globalScanData.creatorNotes) {
+            if ((mask & 32) && globalScanData.creatorNotes) {
                 result += JOINER + globalScanData.creatorNotes;
             }
             if (injectBuffer.length > 0) {
@@ -825,6 +1112,13 @@ export class WorldbookFastScanner {
         const activatedMap = new Map();
         let totalSliceCount = 0;
 
+        const delayLevels = [...new Set(
+            compiled.compiledEntries
+                .filter((item) => item.delayUntilRecursion > 0)
+                .map((item) => item.delayUntilRecursion)
+        )].sort((a, b) => a - b);
+        let currentDelayLevel = delayLevels.shift() ?? 0;
+
         const runOnePass = (currentState, recursionLevel) => {
             // Group entries by exact haystack slice key so identical depth/flags share 1 AC pass.
             const sliceGroups = new Map();
@@ -832,41 +1126,46 @@ export class WorldbookFastScanner {
 
             for (let i = 0; i < compiled.compiledEntries.length; i++) {
                 const item = compiled.compiledEntries[i];
-                const entry = item.entry;
-                if (activatedMap.has(item.uid)) continue;
+                if (activatedMap.has(item.index)) continue;
 
-                if (currentState !== SCAN_STATE.RECURSION && entry.delayUntilRecursion) continue;
-                if (currentState === SCAN_STATE.RECURSION && entry.delayUntilRecursion && entry.delayUntilRecursion > recursionLevel) {
+                if (currentState !== SCAN_STATE.RECURSION && item.delayUntilRecursion) continue;
+                if (currentState === SCAN_STATE.RECURSION && item.delayUntilRecursion && item.delayUntilRecursion > recursionLevel) {
                     continue;
                 }
-                if (currentState === SCAN_STATE.RECURSION && recursive && entry.excludeRecursion) continue;
+                if (currentState === SCAN_STATE.RECURSION && recursive && item.excludeRecursion) continue;
 
                 if (item.decorators.includes('@@activate')) {
                     newlyActivated.push(item);
-                    activatedMap.set(item.uid, item.entry);
+                    activatedMap.set(item.index, item);
                     continue;
                 }
                 if (item.decorators.includes('@@dont_activate')) continue;
 
                 if (item.constant) {
                     newlyActivated.push(item);
-                    activatedMap.set(item.uid, item.entry);
+                    activatedMap.set(item.index, item);
                     continue;
                 }
                 if (!item.hasPrimaryKeys) continue;
 
-                const effDepth = entry.scanDepth ?? defaultDepth;
+                let effDepth;
+                if (item.scanDepth !== null && item.scanDepth !== undefined) {
+                    const rawEntryDepth = Number(item.scanDepth);
+                    effDepth = rawEntryDepth > 0 ? rawEntryDepth + perEntryScanDepthMargin : rawEntryDepth;
+                } else {
+                    effDepth = defaultDepth;
+                }
                 const sliceKey = `${effDepth}|${item.scanMask}`;
                 let bucket = sliceGroups.get(sliceKey);
                 if (!bucket) {
-                    bucket = { sampleEntry: entry, items: [] };
+                    bucket = { sampleItem: item, items: [] };
                     sliceGroups.set(sliceKey, bucket);
                 }
                 bucket.items.push(item);
             }
 
             for (const bucket of sliceGroups.values()) {
-                const haystack = buildBufferSlice(bucket.sampleEntry);
+                const haystack = buildBufferSlice(bucket.sampleItem);
                 if (!haystack) continue;
                 totalSliceCount++;
 
@@ -922,7 +1221,7 @@ export class WorldbookFastScanner {
                         }
                     }
                     newlyActivated.push(item);
-                    activatedMap.set(item.uid, item.entry);
+                    activatedMap.set(item.index, item);
                 }
             }
 
@@ -930,20 +1229,37 @@ export class WorldbookFastScanner {
         };
 
         const firstPass = runOnePass(scanState, 0);
-        if (recursive && firstPass.length > 0) {
+        if (recursive) {
             let newEntries = firstPass;
             let step = 1;
             const limit = maxRecursionSteps > 0 ? maxRecursionSteps : MAX_SCAN_DEPTH;
-            while (newEntries.length > 0 && step <= limit) {
+            let hasMoreWork = newEntries.some((item) => !item.preventRecursion && item.recurseBody);
+            let justAdvancedDelay = false;
+            if (!hasMoreWork && currentDelayLevel > 0 && recurseBuffer.length > 0) {
+                hasMoreWork = true;
+                justAdvancedDelay = true;
+            }
+            while (hasMoreWork && step <= limit) {
                 let appended = false;
                 for (const item of newEntries) {
-                    if (!item.entry.preventRecursion && item.entry.content) {
-                        recurseBuffer.push(item.entry.content);
+                    if (!item.preventRecursion && item.recurseBody) {
+                        recurseBuffer.push(item.recurseBody);
                         appended = true;
                     }
                 }
-                if (!appended) break;
-                newEntries = runOnePass(SCAN_STATE.RECURSION, step);
+                if (!appended && !justAdvancedDelay && newEntries.length > 0 && delayLevels.length === 0) break;
+                justAdvancedDelay = false;
+                newEntries = runOnePass(SCAN_STATE.RECURSION, currentDelayLevel);
+                const forRecursion = newEntries.some((item) => !item.preventRecursion && item.recurseBody);
+                if (forRecursion) {
+                    hasMoreWork = true;
+                } else if (delayLevels.length > 0 && (recurseBuffer.length > 0 || newEntries.length > 0)) {
+                    currentDelayLevel = delayLevels.shift();
+                    hasMoreWork = true;
+                    justAdvancedDelay = true;
+                } else {
+                    hasMoreWork = false;
+                }
                 step++;
             }
         }
@@ -955,7 +1271,7 @@ export class WorldbookFastScanner {
 
         const entriesOut = Array.from(activatedMap.values());
         return {
-            matches: entriesOut.map(e => ({ uid: e.uid, entry: e })),
+            matches: entriesOut.map(item => ({ index: item.index, uid: item.uid, world: item.world })),
             entries: entriesOut,
             scanMs,
             sliceCount: totalSliceCount,
@@ -1026,33 +1342,53 @@ export class WorldbookFastScanner {
 
     /**
      * Checks whether an entry MUST always be kept during `WORLDINFO_ENTRIES_LOADED` pre-filtering
-     * (constant, vectorized, active timed effects capability, probability < 100, `@@activate`,
+     * (externally activated, constant, delayUntilRecursion, vectorized, active timed effects,
+     * probability < 100, `@@activate`, unhandled extended/EJS decorators or `<%` template syntax,
      * or missing global scan context).
      *
-     * @param {Object} entry
+     * @param {Object} entryOrItem
      * @param {string[]} decorators
      * @param {boolean} globalScanDataProvided
+     * @param {Object} [options={}]
      * @returns {{ alwaysKeep: boolean, deterministic: boolean }}
      */
-    _classifyAlwaysKeep(entry, decorators, globalScanDataProvided) {
-        if (!entry) return { alwaysKeep: false, deterministic: false };
-        if (Array.isArray(decorators) && decorators.includes('@@activate')) {
+    _classifyAlwaysKeep(entryOrItem, decorators, globalScanDataProvided, options = {}) {
+        if (!entryOrItem) return { alwaysKeep: false, deterministic: false };
+        if (isEntryExternallyActivated(entryOrItem.world, entryOrItem.uid, options.externalActivations)) {
             return { alwaysKeep: true, deterministic: true };
         }
-        if (entry.constant) {
+        const decs = Array.isArray(decorators)
+            ? decorators
+            : (Array.isArray(entryOrItem.decorators) ? entryOrItem.decorators : []);
+        if (decs.includes('@@activate')) {
             return { alwaysKeep: true, deterministic: true };
         }
-        if (entry.vectorized || (entry.extensions && entry.extensions.vectorized)) {
+        if (entryOrItem.constant) {
+            return { alwaysKeep: true, deterministic: true };
+        }
+        if (entryOrItem.delayUntilRecursion) {
             return { alwaysKeep: true, deterministic: false };
         }
-        if (Number(entry.sticky || 0) > 0 || Number(entry.cooldown || 0) > 0 || Number(entry.delay || 0) > 0) {
+        if (entryOrItem.vectorized || (entryOrItem.extensions && entryOrItem.extensions.vectorized)) {
             return { alwaysKeep: true, deterministic: false };
         }
-        const prob = entry.probability !== undefined ? Number(entry.probability) : 100;
-        if ((entry.useProbability && prob < 100) || prob < 100) {
+        if (Number(entryOrItem.sticky || 0) > 0 || Number(entryOrItem.cooldown || 0) > 0 || Number(entryOrItem.delay || 0) > 0) {
             return { alwaysKeep: true, deterministic: false };
         }
-        if (!globalScanDataProvided && computeScanFieldMask(entry) !== 0) {
+        const prob = entryOrItem.probability !== undefined ? Number(entryOrItem.probability) : 100;
+        if ((entryOrItem.useProbability && prob < 100) || prob < 100) {
+            return { alwaysKeep: true, deterministic: false };
+        }
+        const hasExtendedOrTemplate = entryOrItem.hasTemplateOrExtendedSyntax !== undefined
+            ? Boolean(entryOrItem.hasTemplateOrExtendedSyntax)
+            : hasUnhandledExtendedOrTemplateSyntax(entryOrItem, decs);
+        if (hasExtendedOrTemplate) {
+            return { alwaysKeep: true, deterministic: false };
+        }
+        const scanMask = entryOrItem.scanMask !== undefined
+            ? entryOrItem.scanMask
+            : computeScanFieldMask(entryOrItem);
+        if (!globalScanDataProvided && scanMask !== 0) {
             return { alwaysKeep: true, deterministic: false };
         }
         return { alwaysKeep: false, deterministic: false };
@@ -1061,9 +1397,11 @@ export class WorldbookFastScanner {
     /**
      * Active Pre-Filter hook for SillyTavern `WORLDINFO_ENTRIES_LOADED` (`world-info.js:4492`).
      * Computes the full Aho-Corasick + Recursive Closure across `{ globalLore, characterLore,
-     * chatLore, personaLore }`, preserves 100% of `constant`, `vectorized`, `timedEffects`,
-     * `probability < 100`, `@@activate`, and recursively reachable entries, and marks unreachable
-     * entries as `disable: true` on shallow per-bucket clones (never mutating cached worldbook objects).
+     * chatLore, personaLore }` using unique flat indices `0..N-1` (no object-ref sets, no UID
+     * collisions), preserves 100% of `externalActivations`, `constant`, `delayUntilRecursion`,
+     * `vectorized`, `timedEffects`, `probability < 100`, `@@activate`, extended/EJS template
+     * entries, and recursively reachable entries, and marks unreachable entries as `disable: true`
+     * on shallow per-bucket clones (never mutating cached worldbook objects).
      *
      * @param {Object} eventPayload
      * @param {Object} [options={}]
@@ -1074,7 +1412,7 @@ export class WorldbookFastScanner {
         if (!eventPayload || typeof eventPayload !== 'object') {
             return { bypassed: true, total: 0, kept: 0, skipped: 0, preFilterMs: 0 };
         }
-        if (Number(options.minActivations || 0) > 0) {
+        if (Number(options.minActivations || 0) > 0 || options.hasPromptOnlyRegex) {
             return { bypassed: true, total: 0, kept: 0, skipped: 0, preFilterMs: 0 };
         }
         const messages = Array.isArray(options.messages) ? options.messages : null;
@@ -1082,13 +1420,15 @@ export class WorldbookFastScanner {
             return { bypassed: true, total: 0, kept: 0, skipped: 0, preFilterMs: 0 };
         }
 
-        const bucketNames = ['chatLore', 'personaLore', 'globalLore', 'characterLore'];
         let totalActive = 0;
-        for (const b of bucketNames) {
-            const arr = eventPayload[b];
+        const flatPositions = [];
+        for (let b = 0; b < LOADED_BUCKET_ORDER.length; b++) {
+            const bucketName = LOADED_BUCKET_ORDER[b];
+            const arr = eventPayload[bucketName];
             if (!Array.isArray(arr)) continue;
             for (let i = 0; i < arr.length; i++) {
                 const e = arr[i];
+                flatPositions.push({ bucketName, bucketIndex: i });
                 if (e && !e.disable && e.enabled !== false) totalActive++;
             }
         }
@@ -1107,27 +1447,29 @@ export class WorldbookFastScanner {
         }
 
         const globalScanDataProvided = options.globalScanDataProvided === true;
-        const keptEntries = new Set();
+        const keptIndices = new Set();
         const deterministicRecurse = [];
         const uncertainRecurse = [];
 
         for (let i = 0; i < compiled.compiledEntries.length; i++) {
             const item = compiled.compiledEntries[i];
-            const cls = this._classifyAlwaysKeep(item.entry, item.decorators, globalScanDataProvided);
+            const cls = this._classifyAlwaysKeep(item, item.decorators, globalScanDataProvided, {
+                externalActivations: options.externalActivations,
+            });
             if (!cls.alwaysKeep) continue;
-            keptEntries.add(item.entry);
-            if (!item.entry.preventRecursion && item.entry.content) {
-                const body = parseDecorators(item.entry.content)[1] || item.entry.content;
+            keptIndices.add(item.index);
+            if (!item.preventRecursion && item.recurseBody) {
                 if (cls.deterministic) {
-                    deterministicRecurse.push(body);
+                    deterministicRecurse.push(item.recurseBody);
                 } else {
-                    uncertainRecurse.push(body);
+                    uncertainRecurse.push(item.recurseBody);
                 }
             }
         }
 
         const baseScanOpts = {
             scanDepth: options.scanDepth,
+            perEntryScanDepthMargin: options.perEntryScanDepthMargin,
             globalScanData: options.globalScanData,
             injectBuffer: options.injectBuffer,
             recursive: options.recursive !== false,
@@ -1135,16 +1477,17 @@ export class WorldbookFastScanner {
             scanState: SCAN_STATE.INITIAL,
         };
 
-        // Pass 1: Exact deterministic closure (chat + constant/@@activate entries)
+        // Pass 1: Exact deterministic closure (chat + constant/@@activate/externally-activated entries)
         const detRes = this.scanMessages(compiled, messages, {
             ...baseScanOpts,
             recurseBuffer: deterministicRecurse,
+            conservativeNegativeSecondary: Boolean(options.isSwipe),
         });
         for (let i = 0; i < detRes.entries.length; i++) {
-            keptEntries.add(detRes.entries[i]);
+            keptIndices.add(detRes.entries[i].index);
         }
 
-        // Pass 2: Upper-bound closure when uncertain entries (probability<100 / timedEffects / vectorized) exist
+        // Pass 2: Upper-bound closure when uncertain entries (probability<100 / timedEffects / vectorized / delayed / template) exist
         if (uncertainRecurse.length > 0 && options.recursive !== false) {
             const upperRes = this.scanMessages(compiled, messages, {
                 ...baseScanOpts,
@@ -1152,25 +1495,23 @@ export class WorldbookFastScanner {
                 conservativeNegativeSecondary: true,
             });
             for (let i = 0; i < upperRes.entries.length; i++) {
-                keptEntries.add(upperRes.entries[i]);
+                keptIndices.add(upperRes.entries[i].index);
             }
         }
 
-        // Non-mutating shallow-clone disable on unreachable entries
+        // Non-mutating shallow-clone disable on unreachable entries via deterministic flat index
         let kept = 0;
         let skipped = 0;
-        for (const b of bucketNames) {
-            const arr = eventPayload[b];
-            if (!Array.isArray(arr)) continue;
-            for (let i = 0; i < arr.length; i++) {
-                const entry = arr[i];
-                if (!entry || entry.disable === true || entry.enabled === false) continue;
-                if (!keptEntries.has(entry)) {
-                    arr[i] = { ...entry, disable: true };
-                    skipped++;
-                } else {
-                    kept++;
-                }
+        for (let flatIdx = 0; flatIdx < flatPositions.length; flatIdx++) {
+            const pos = flatPositions[flatIdx];
+            const arr = eventPayload[pos.bucketName];
+            const entry = arr[pos.bucketIndex];
+            if (!entry || entry.disable === true || entry.enabled === false) continue;
+            if (!keptIndices.has(flatIdx)) {
+                arr[pos.bucketIndex] = { ...entry, disable: true };
+                skipped++;
+            } else {
+                kept++;
             }
         }
 
