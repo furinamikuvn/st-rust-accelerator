@@ -2058,7 +2058,7 @@ async function initExtension() {
             const thRenderDepth = ctxForPool && ctxForPool.extensionSettings && ctxForPool.extensionSettings.tavern_helper &&
                 ctxForPool.extensionSettings.tavern_helper.render && ctxForPool.extensionSettings.tavern_helper.render.depth;
             const configuredPoolSlots = Number.isFinite(Number(thRenderDepth)) && Number(thRenderDepth) >= 1
-                ? clampPoolSlots(thRenderDepth)
+                ? Math.max(4, clampPoolSlots(Number(thRenderDepth) * 2))
                 : 4;
 
             iframePoolInstance = new IframePoolManager({

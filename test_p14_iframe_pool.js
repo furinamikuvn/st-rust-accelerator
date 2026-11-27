@@ -809,6 +809,7 @@ async function runTests() {
         const pool = new IframePoolManager({
             chatSelector: '#chat',
             maxActiveSlots: 2,
+            maxVisibleBurst: 2,
             pinnedCooldownMs: 0, // allow immediate re-eviction during stress loop
             hoister,
             compositorGuard,
@@ -897,7 +898,7 @@ async function runTests() {
         assert.strictEqual(IndexExportedPoolManager, IframePoolManager);
         assert.ok(api.iframePool instanceof IframePoolManager, 'api.iframePool must be IframePoolManager instance');
         assert.strictEqual(api.getStats().isIframePoolEnabled, true);
-        assert.strictEqual(api.getStats().iframePoolStats.maxActiveSlots, 3, 'Must honor tavern_helper.render.depth = 3');
+        assert.strictEqual(api.getStats().iframePoolStats.maxActiveSlots, 6, 'Must honor tavern_helper.render.depth = 3 (depth * 2 = 6 iframe slots)');
 
         assert.strictEqual(api.setIframePoolMaxSlots(5), 5);
         assert.strictEqual(api.getStats().iframePoolStats.maxActiveSlots, 5);

@@ -641,6 +641,7 @@ async function run() {
             const pool = new IframePoolManager({
                 chatSelector: '#chat',
                 dwellMs: 150,
+                rehydrateCooldownMs: 0,
                 swapTimeoutMs: 1000,
                 pinnedCooldownMs: 0,
                 hoister,
@@ -683,7 +684,15 @@ async function run() {
             assert.strictEqual(host0.shadowRoot.querySelectorAll('.st-rehydrate-pill').length, 0, '0 .st-rehydrate-pill allowed');
             assert.strictEqual(host1.shadowRoot.querySelectorAll('.st-rehydrate-pill').length, 0, '0 .st-rehydrate-pill allowed');
 
-            // 2A: PointerEnter Auto-Wake on host0
+            // 2A: PointerEnter Auto-Wake on host0 (simulate scrolling up so mes 4..5 move offscreen)
+            const live4 = env.chatEl.querySelector('iframe[id="TH-message--4-0"]');
+            const live5 = env.chatEl.querySelector('iframe[id="TH-message--5-0"]');
+            if (live4) live4._rect = { top: 1100, bottom: 1360, width: 640, height: 260 };
+            if (live5) live5._rect = { top: 1400, bottom: 1660, width: 640, height: 260 };
+            for (const io of env.intersectionObservers) {
+                if (live4 && io.targets.has(live4)) io.trigger(live4, false, 0);
+                if (live5 && io.targets.has(live5)) io.trigger(live5, false, 0);
+            }
             host0._rect = { top: 120, bottom: 380, width: 640, height: 260 };
             const batchCountBeforeWake = observer.getStats().dispatchedBatches;
             const wakePromise0 = pool.beginAutoWake('TH-message--0-0', 'pointerenter');
@@ -796,7 +805,89 @@ async function run() {
         console.log('Test 3 PASS');
     }
 
-    console.log(`\nALL P20 UNIT/INTEGRATION TESTS PASSED (${passed}/3)`);
+    // ─── Test 4: Visible-Viewport Anti-Ping-Pong (4 Widgets on Same Message) ───
+    console.log('--- Test 4: Visible-Viewport Never-Evict & Anti-Ping-Pong Cohesion ---');
+    {
+        const env = createP20MockDomEnv();
+        env.install();
+        try {
+            for (const cap of [2, 4]) {
+                const pool = new IframePoolManager({
+                    chatSelector: '#chat',
+                    maxActiveSlots: cap,
+                    dwellMs: 80,
+                    rehydrateCooldownMs: 1200,
+                    pinnedCooldownMs: 0,
+                });
+                pool.init();
+
+                // Mount 4 visible HUD widgets on the SAME message (mesid=10)
+                const mes10 = env.parentDoc.createElement('div');
+                mes10.className = 'mes';
+                mes10.setAttribute('mesid', '10');
+                for (let w = 0; w < 4; w++) {
+                    const fr = env.parentDoc.createElement('iframe');
+                    fr.id = `TH-message--10-${w}`;
+                    fr.className = 'hud-frame';
+                    fr._rect = { top: 60 + w * 180, bottom: 220 + w * 180, width: 640, height: 160 };
+                    fr.srcdoc = makeHeavyHudHtml(100 + w);
+                    mes10.appendChild(fr);
+                }
+                env.chatEl.appendChild(mes10);
+
+                // Even with maxActiveSlots=2 or 4, visible widgets MUST NEVER be evicted (0 ping-pong)
+                pool.reconcilePool();
+                await new Promise((r) => setTimeout(r, 250));
+                assert.strictEqual(pool.getStats().evictionsTotal, 0, `cap=${cap}: visible widgets must have 0 evictions`);
+                assert.strictEqual(pool.getStats().activeLiveIframes, 4, `cap=${cap}: all 4 visible widgets must stay live`);
+                assert.strictEqual(pool.getStats().hibernatedSnapshots, 0, `cap=${cap}: 0 snapshots created for visible widgets`);
+
+                // Add 2 older offscreen messages (mes 1 & mes 2) -> reconcilePool must evict ONLY the 2 offscreen ones
+                const offFrames = [];
+                for (let oldId of [1, 2]) {
+                    const mOld = env.parentDoc.createElement('div');
+                    mOld.className = 'mes';
+                    mOld.setAttribute('mesid', String(oldId));
+                    const fr = env.parentDoc.createElement('iframe');
+                    fr.id = `TH-message--${oldId}-0`;
+                    fr.className = 'hud-frame';
+                    fr._rect = { top: -1200 + oldId * 200, bottom: -1000 + oldId * 200, width: 640, height: 180 };
+                    fr.srcdoc = makeHeavyHudHtml(oldId);
+                    mOld.appendChild(fr);
+                    env.chatEl.appendChild(mOld);
+                    offFrames.push(fr);
+                }
+                const io = Array.from(env.intersectionObservers).find((obs) => obs.targets.has(offFrames[0]));
+                if (io) {
+                    for (const fr of offFrames) io.trigger(fr, false, 0);
+                }
+                pool.reconcilePool();
+                assert.strictEqual(pool.getStats().evictionsTotal, 2, `cap=${cap}: must evict only the 2 offscreen iframes`);
+                assert.strictEqual(pool.getStats().activeLiveIframes, 4, `cap=${cap}: 4 visible widgets on mes10 must remain live`);
+                assert.strictEqual(pool.getStats().hibernatedSnapshots, 2, `cap=${cap}: 2 offscreen snapshots created`);
+
+                // Anti-thrash cooldown check: freshly dehydrated host1 must stay COLD_SHADOW during 150ms (< 1200ms cooldown)
+                const offHost1 = env.chatEl.querySelector('.st-shadow-snapshot-host[data-st-iframe-id="TH-message--1-0"]');
+                assert.ok(offHost1, 'Offscreen snapshot host for mes 1 must exist');
+                offHost1._rect = { top: 200, bottom: 380, width: 640, height: 180 };
+                for (const obs of env.intersectionObservers) {
+                    if (obs.targets.has(offHost1)) obs.trigger(offHost1, true, 0.9);
+                }
+                await new Promise((r) => setTimeout(r, 150));
+                assert.strictEqual(pool.snapshots.get('TH-message--1-0').state, 'COLD_SHADOW', `cap=${cap}: rehydrateCooldownMs=1200 must block immediate ping-pong auto-wake`);
+
+                env.chatEl.innerHTML = '';
+                pool.clearSnapshots();
+                pool.destroy();
+            }
+        } finally {
+            env.restore();
+        }
+        passed++;
+        console.log('Test 4 PASS');
+    }
+
+    console.log(`\nALL P20 UNIT/INTEGRATION TESTS PASSED (${passed}/4)`);
 }
 
 run().catch((err) => {

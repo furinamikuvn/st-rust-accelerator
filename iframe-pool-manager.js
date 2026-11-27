@@ -18,6 +18,8 @@ const MAX_POOL_SLOTS = 8;
 const DEFAULT_PINNED_COOLDOWN_MS = 5000;
 const DEFAULT_REHYDRATE_TARGET_MS = 50;
 const DEFAULT_DWELL_MS = 150;
+const DEFAULT_REHYDRATE_COOLDOWN_MS = 1200;
+const DEFAULT_MAX_VISIBLE_BURST = 12;
 const DEFAULT_SWAP_TIMEOUT_MS = 1500;
 
 const SHADOW_SHELL_CSS = `
@@ -574,6 +576,8 @@ class IframePoolManager {
             pinnedCooldownMs: DEFAULT_PINNED_COOLDOWN_MS,
             rehydrateTargetMs: DEFAULT_REHYDRATE_TARGET_MS,
             dwellMs: DEFAULT_DWELL_MS,
+            rehydrateCooldownMs: DEFAULT_REHYDRATE_COOLDOWN_MS,
+            maxVisibleBurst: DEFAULT_MAX_VISIBLE_BURST,
             swapTimeoutMs: DEFAULT_SWAP_TIMEOUT_MS,
             targetAllSrcdoc: false,
             ...options,
@@ -1156,13 +1160,38 @@ class IframePoolManager {
             return b.seq - a.seq;
         });
 
+        // Never Evict Visible + Same-Message Cohesion:
+        // Collect all mesIds that have at least one currently visible iframe in the viewport.
+        const visibleMesIds = new Set();
+        for (let i = 0; i < ranked.length; i++) {
+            const item = ranked[i];
+            if (item.isIntersecting && item.mesId >= 0) {
+                visibleMesIds.add(item.mesId);
+            }
+        }
+        const allowEvictVisible = Boolean(opts && opts.allowEvictVisible);
+        const maxVisibleBurst = Math.max(
+            this.options.maxActiveSlots,
+            Number(this.options.maxVisibleBurst ?? DEFAULT_MAX_VISIBLE_BURST)
+        );
+
         // Also treat MVH hidden siblings of any viewport whose primary tab survived in top maxActiveSlots as protected
         let primaryCount = 0;
+        let protectedVisibleCount = 0;
         const survivingViewports = new Set(activeMvhViewports);
         const toEvict = [];
         for (let i = 0; i < ranked.length; i++) {
             const item = ranked[i];
             if (item.isMvhProtected) continue;
+            const isVisibleCohesive = Boolean(
+                item.isIntersecting || (item.mesId >= 0 && visibleMesIds.has(item.mesId))
+            );
+            if (!allowEvictVisible && isVisibleCohesive && protectedVisibleCount < maxVisibleBurst) {
+                protectedVisibleCount++;
+                primaryCount++;
+                if (item.vp) survivingViewports.add(item.vp);
+                continue;
+            }
             if (primaryCount < this.options.maxActiveSlots) {
                 primaryCount++;
                 if (item.vp) survivingViewports.add(item.vp);
@@ -1419,6 +1448,7 @@ class IframePoolManager {
             sheetKeys: [...assetInfo.sheetKeys],
             tailwindSig: assetInfo.tailwindSig,
             state: 'COLD_SHADOW',
+            dehydratedAt: nowMs(),
             isIntersecting: false,
             dwellTimer: null,
             staging: null,
@@ -1443,6 +1473,9 @@ class IframePoolManager {
             entry.dwellTimer = null;
         }
         const dwellMs = Math.max(0, Number(this.options.dwellMs ?? DEFAULT_DWELL_MS));
+        const cooldownMs = Math.max(0, Number(this.options.rehydrateCooldownMs ?? DEFAULT_REHYDRATE_COOLDOWN_MS));
+        const sinceDehydrate = entry.dehydratedAt ? Math.max(0, nowMs() - entry.dehydratedAt) : cooldownMs;
+        const waitMs = Math.max(dwellMs, cooldownMs - sinceDehydrate);
         entry.dwellTimer = setTimeout(() => {
             entry.dwellTimer = null;
             if (!this.isEnabled || this.isScrolling) return;
@@ -1451,7 +1484,7 @@ class IframePoolManager {
             if (cur.isIntersecting || this._estimateIntersecting(cur.host)) {
                 this.beginAutoWake(iframeId, 'viewport-dwell');
             }
-        }, dwellMs);
+        }, waitMs);
     }
 
     _restoreIframeUiAndScroll(iframe, record) {
@@ -1657,8 +1690,15 @@ class IframePoolManager {
         const uiRestoredNow = frameReady ? this._restoreIframeUiAndScroll(stagingIframe, entry.record) : false;
 
         // Free space BEFORE promoting staging iframe so active count stays <= maxActiveSlots
+        // (Only evict offscreen slots unless live visible count exceeds maxVisibleBurst)
+        const maxVisibleBurst = Math.max(
+            this.options.maxActiveSlots,
+            Number(this.options.maxVisibleBurst ?? DEFAULT_MAX_VISIBLE_BURST)
+        );
         while (this.liveSlots.size >= this.options.maxActiveSlots) {
-            const victim = this._selectSingleEvictionVictim();
+            const victim = this._selectSingleEvictionVictim({
+                allowEvictVisible: this.liveSlots.size >= maxVisibleBurst,
+            });
             if (!victim) break;
             if (!this.dehydrateIframe(victim)) {
                 this._forgetLiveIframe(victim);
@@ -1848,7 +1888,7 @@ class IframePoolManager {
 
         // Free space BEFORE mounting the restored iframe so active count stays <= maxActiveSlots
         while (this.liveSlots.size >= this.options.maxActiveSlots) {
-            const victim = this._selectSingleEvictionVictim();
+            const victim = this._selectSingleEvictionVictim({ allowEvictVisible: true });
             if (!victim) break;
             if (!this.dehydrateIframe(victim)) {
                 this._forgetLiveIframe(victim);
@@ -1941,15 +1981,28 @@ class IframePoolManager {
         return iframe;
     }
 
-    _selectSingleEvictionVictim() {
+    _selectSingleEvictionVictim(opts = {}) {
         const now = nowMs();
+        const allowEvictVisible = Boolean(opts && opts.allowEvictVisible);
         const activeMvhViewports = this._collectActiveMvhViewports();
+        const visibleMesIds = new Set();
+        for (const [, slot] of this.liveSlots.entries()) {
+            if (slot.isIntersecting && slot.mesId >= 0) {
+                visibleMesIds.add(slot.mesId);
+            }
+        }
         let bestIframe = null;
         let bestScore = Infinity;
 
         for (const [iframe, slot] of this.liveSlots.entries()) {
             const vp = this._getMvhViewport(iframe);
             if (vp && this._isHiddenMvhTab(iframe) && (activeMvhViewports.has(vp) || this._estimateIntersecting(vp))) {
+                continue;
+            }
+            const isVisibleCohesive = Boolean(
+                slot.isIntersecting || (slot.mesId >= 0 && visibleMesIds.has(slot.mesId))
+            );
+            if (!allowEvictVisible && isVisibleCohesive) {
                 continue;
             }
             const isPinned = slot.pinnedUntil > now ? 1 : 0;
