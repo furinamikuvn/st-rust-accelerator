@@ -2,14 +2,14 @@
  * Phase P22 Gate G3 Release Audit (`test_p22_g3_release_audit.js`)
  *
  * Verifies:
- *   1. Version 4.0.0 consistency (`manifest.json`, `server-plugin/package.json`),
+ *   1. Version 4.0.1 consistency (`manifest.json`, `server-plugin/package.json`),
  *      deleted `iframe-lazy-mounter.js`, clean `D:\ST\SillyTavern` core, and
  *      unpatched `window.requestAnimationFrame` (`parentWindowRafPatched === false`).
- *   2. Settings Drawer v4.0.0 UI & runtime telemetry across Gear 1 (404 fallback)
+ *   2. Settings Drawer v4.0.1 UI & runtime telemetry across Gear 1 (404 fallback)
  *      and Gear 2 (200 Read-Only native plugin), including `0.00 MB (0 B)` ROM,
  *      `0 Main-Thread WASM`, `UnifiedChatObserver` skipped text-stream mutations,
  *      `autoWakes` & `0 badge` in Pool telemetry, `Iframe-Only rAF`, `lz4` default
- *      codec, `0` `.st-rehydrate-pill` nodes, and `getStats().version === '4.0.0'`.
+ *      codec, `0` `.st-rehydrate-pill` nodes, and `getStats().version === '4.0.1'`.
  *   3. `WorldbookFastScanner.prefilterLoadedEntries` updates `#st-rust-stat-worldbook`
  *      with real `preFilterSkippedEntries > 0`, and `VaultClient` enforces default
  *      Zero-ROM invariants (`storageBackend === 'memory'`, `romBytesUsed === 0`,
@@ -262,14 +262,14 @@ function createDrawerMockDom() {
 async function runTests() {
     let passed = 0;
 
-    // ─── Test 1: Version 4.0.0, Core Hygiene & Unpatched window.rAF ───
-    console.log('--- Test 1: Version 4.0.0, Core Hygiene & Native window.rAF Guard ---');
+    // ─── Test 1: Version 4.0.1, Core Hygiene & Unpatched window.rAF ───
+    console.log('--- Test 1: Version 4.0.1, Core Hygiene & Native window.rAF Guard ---');
     {
         const manifest = JSON.parse(fs.readFileSync(path.resolve('./manifest.json'), 'utf8'));
         const pluginPkg = JSON.parse(fs.readFileSync(path.resolve('./server-plugin/package.json'), 'utf8'));
-        assert.strictEqual(manifest.version, '4.0.0');
+        assert.strictEqual(manifest.version, '4.0.1');
         assert.ok(manifest.display_name.includes('v4'), 'manifest display_name must reflect v4');
-        assert.strictEqual(pluginPkg.version, '4.0.0');
+        assert.strictEqual(pluginPkg.version, '4.0.1');
         assert.strictEqual(fs.existsSync(path.resolve('./iframe-lazy-mounter.js')), false, 'iframe-lazy-mounter.js must stay removed');
 
         const stStatus = execFileSync('git', ['-C', 'D:/ST/SillyTavern', 'status', '--short'], { encoding: 'utf8' }).trim();
@@ -281,8 +281,8 @@ async function runTests() {
         console.log('Test 1 PASS');
     }
 
-    // ─── Test 2: Settings Drawer v4.0.0 Dual-Gear Badge & Runtime Telemetry ───
-    console.log('--- Test 2: Settings Drawer v4.0.0 Dual-Gear Badge & Telemetry Fields ---');
+    // ─── Test 2: Settings Drawer v4.0.1 Dual-Gear Badge & Runtime Telemetry ───
+    console.log('--- Test 2: Settings Drawer v4.0.1 Dual-Gear Badge & Telemetry Fields ---');
     const prevDoc = globalThis.document;
     const prevWin = globalThis.window;
     const prevCss = globalThis.CSSStyleSheet;
@@ -337,7 +337,7 @@ async function runTests() {
         assert.strictEqual(globalThis.window.requestAnimationFrame, nativeRaf, 'window.requestAnimationFrame must remain untouched');
 
         const api = globalThis.window.__ST_RUST_ACCELERATOR;
-        assert.strictEqual(api.getStats().version, '4.0.0');
+        assert.strictEqual(api.getStats().version, '4.0.1');
         assert.strictEqual(api.getStats().mainThreadWasmLoaded, false);
 
         const badge = env.doc.getElementById('st-rust-server-badge');

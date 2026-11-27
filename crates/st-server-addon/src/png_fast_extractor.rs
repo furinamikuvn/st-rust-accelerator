@@ -1204,8 +1204,10 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_png_with_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1244,6 +1246,7 @@ mod tests {
 
     #[test]
     fn test_scan_characters_shallow_batch_ccv3_v1_corrupt_and_cache_invalidation() {
+        let _cache_guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = clear_character_stat_cache_impl();
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("st_p18_png_test_{}_{}", std::process::id(), id));
@@ -1394,6 +1397,7 @@ mod tests {
         assert!(overflow_fmt.contains('@') && overflow_fmt.ends_with("ms"));
 
         // Verify V1 card without chat/create_date uses local humanized datetime for chat and UTC ISO8601 for create_date
+        let _cache_guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = clear_character_stat_cache_impl();
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("st_p25_local_time_{}_{}", std::process::id(), id));

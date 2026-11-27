@@ -1153,7 +1153,7 @@ function installSettingsDrawer() {
     drawer.className = 'inline-drawer st-rust-drawer';
     drawer.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>🚀 ST Rust Accelerator v4.0.0 (Dual-Gear Zero-ROM Rust Hypervisor)</b>
+            <b>🚀 ST Rust Accelerator v4.0.1 (Dual-Gear Zero-ROM Rust Hypervisor)</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content" style="padding: 10px; font-size: 0.9em; display: none;">
@@ -1228,7 +1228,7 @@ function installSettingsDrawer() {
             </div>
 
             <div class="st-rust-v3-panel" style="margin-bottom: 12px;">
-                <div style="font-weight: bold; margin-bottom: 6px; color: #38bdf8;">📊 Telemetry Đo Lường Thực Tế v4.0.0 (100% Runtime):</div>
+                <div style="font-weight: bold; margin-bottom: 6px; color: #38bdf8;">📊 Telemetry Đo Lường Thực Tế v4.0.1 (100% Runtime):</div>
                 <div class="st-rust-v3-telemetry-grid">
                     <div>• Dữ liệu cắt tỉa: <b id="st-rust-stat-stripped" style="color: #4ade80;">0.00 MB</b></div>
                     <div>• Card / Chat bóc tách: <b id="st-rust-stat-cards">0 / 0</b></div>
@@ -1366,7 +1366,7 @@ function installSettingsDrawer() {
     });
 
     checkServerStatus();
-    debugLog('Settings drawer v4.0.0 installed.');
+    debugLog('Settings drawer v4.0.1 installed.');
 }
 
 /**
@@ -2611,7 +2611,7 @@ async function initExtension() {
                 probeDualGearStatus,
                 getDualGearState,
                 getStats: () => ({
-                    version: '4.0.0',
+                    version: '4.0.1',
                     wasmReady: vaultClient.isReady(),
                     mainThreadWasmLoaded: false,
                     dualGear: getDualGearState(),

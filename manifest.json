@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "Nukumizu & Tawa",
-    "version": "4.0.0",
+    "version": "4.0.1",
     "homePage": "https://github.com/furinamikuvn/st-rust-accelerator",
     "description": "Dual-Gear Zero-ROM Rust Hypervisor for SillyTavern: Gear 2 Read-Only Rust Native (rayon+mmap) + Gear 1 Pure WASM simd128, 0 B ROM In-Memory LZ4 Ring Arena (<= 32 MiB), UnifiedChatObserver + ResizeObserver Scroller + Iframe-Only CanvasThrottler, SIMD srcdoc Hoister + 4-Slot Invisible Auto-Wake Pool, WORLDINFO_ENTRIES_LOADED Active Pre-Filter, Single-Active-Chat Heap & Fail-Closed SHA-256."
 }
