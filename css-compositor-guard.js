@@ -345,6 +345,7 @@ class CssCompositorGuard {
 
     _isTargetHudIframe(iframe) {
         if (!iframe || iframe.tagName !== 'IFRAME') return false;
+        if (typeof iframe.getAttribute === 'function' && iframe.getAttribute('data-st-staging-wake') === '1') return false;
         const id = iframe.id || '';
         const name = iframe.name || '';
         if (id.startsWith('TH-') || name.startsWith('TH-')) return true;

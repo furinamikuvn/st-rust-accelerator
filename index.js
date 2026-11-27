@@ -1104,7 +1104,7 @@ function installSettingsDrawer() {
         return;
     }
 
-    const currentPoolMax = iframePoolInstance ? iframePoolInstance.getStats().maxActiveSlots : 2;
+    const currentPoolMax = iframePoolInstance ? iframePoolInstance.getStats().maxActiveSlots : 4;
     const drawer = document.createElement('div');
     drawer.id = 'st-rust-accelerator-drawer';
     drawer.className = 'inline-drawer st-rust-drawer';
@@ -1157,9 +1157,9 @@ function installSettingsDrawer() {
                     <input type="checkbox" id="st-rust-toggle-pool" ${isIframePoolEnabled ? 'checked' : ''}>
                     <span><b>4. Active Iframe Pool &amp; Shadow Snapshot</b></span>
                 </label>
-                <label style="display: flex; align-items: center; gap: 4px; font-size: 0.85em;" title="Số iframe sống tối đa (1..6)">
+                <label style="display: flex; align-items: center; gap: 4px; font-size: 0.85em;" title="Số iframe sống tối đa (2..8)">
                     <span>Slots:</span>
-                    <input type="number" id="st-rust-pool-max-slots" class="st-rust-v3-slots-input" min="1" max="6" value="${currentPoolMax}">
+                    <input type="number" id="st-rust-pool-max-slots" class="st-rust-v3-slots-input" min="2" max="8" value="${currentPoolMax}">
                 </label>
             </div>
 
@@ -1373,7 +1373,7 @@ function updateTelemetryUI() {
         const hUnique = hoistStats ? hoistStats.cachedUniqueSheets : 0;
         const hTw = hoistStats ? hoistStats.hoistedTailwindFrames : 0;
         const pLive = poolStats ? poolStats.activeLiveIframes : 0;
-        const pMax = poolStats ? poolStats.maxActiveSlots : 2;
+        const pMax = poolStats ? poolStats.maxActiveSlots : 4;
         const pSnap = poolStats ? poolStats.hibernatedSnapshots : 0;
         const pMs = poolStats ? Number(poolStats.lastRehydrateMs || 0).toFixed(1) : '0.0';
         elHoisterPool.textContent =
@@ -1914,6 +1914,7 @@ async function initExtension() {
                 minStyleBytes: 256,
                 minDataUriBytes: 1024,
                 unifiedObserver: unifiedObserverInstance,
+                vaultClient,
             });
             assetHoisterInstance.init();
 
@@ -1937,13 +1938,15 @@ async function initExtension() {
                 ctxForPool.extensionSettings.tavern_helper.render && ctxForPool.extensionSettings.tavern_helper.render.depth;
             const configuredPoolSlots = Number.isFinite(Number(thRenderDepth)) && Number(thRenderDepth) >= 1
                 ? clampPoolSlots(thRenderDepth)
-                : 2;
+                : 4;
 
             iframePoolInstance = new IframePoolManager({
                 chatSelector: '#chat',
                 maxActiveSlots: configuredPoolSlots,
                 pinnedCooldownMs: 5000,
                 rehydrateTargetMs: 50,
+                dwellMs: 150,
+                swapTimeoutMs: 1500,
                 hoister: assetHoisterInstance,
                 compositorGuard: compositorGuardInstance,
                 canvasThrottler: canvasThrottlerInstance,

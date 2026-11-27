@@ -645,9 +645,11 @@ async function runTests() {
             return origDetach(iframe);
         };
 
-        assert.strictEqual(clampPoolSlots(0), 1);
+        assert.strictEqual(clampPoolSlots(0), 2);
         assert.strictEqual(clampPoolSlots(2), 2);
-        assert.strictEqual(clampPoolSlots(99), 6);
+        assert.strictEqual(clampPoolSlots(4), 4);
+        assert.strictEqual(clampPoolSlots(99), 8);
+        assert.strictEqual(clampPoolSlots(undefined), 4);
 
         const pool = new IframePoolManager({
             chatSelector: '#chat',
@@ -705,6 +707,8 @@ async function runTests() {
         assert.ok(host0.style.cssText.includes('content-visibility:auto'));
         assert.ok(host0.shadowRoot.adoptedStyleSheets.length >= 2, 'ShadowRoot must adopt shared parent shell + hoisted CSSStyleSheet');
         assert.strictEqual(host0.shadowRoot.querySelectorAll('script').length, 0, 'Shadow DOM must contain 0 <script>');
+        assert.strictEqual(host0.shadowRoot.querySelectorAll('.st-rehydrate-pill').length, 0, 'Shadow DOM must contain ZERO .st-rehydrate-pill badges (P20)');
+        assert.strictEqual(SHADOW_SHELL_CSS.includes('.st-rehydrate-pill'), false, 'SHADOW_SHELL_CSS must not define .st-rehydrate-pill');
         assert.strictEqual(host0.shadowRoot.querySelectorAll('img').length, 1, 'Shadow DOM must render canvas <img> snapshot');
 
         // Verify cleanup order: guards detached BEFORE iframe removed from DOM, and stop() called
@@ -971,14 +975,16 @@ async function runTests() {
 
         const pool = new IframePoolManager({
             chatSelector: '#chat',
-            maxActiveSlots: 1,
+            maxActiveSlots: 2,
             pinnedCooldownMs: 0,
         });
         pool.init();
 
-        // Older offscreen HUD message (mes 0) -> SHOULD still be hibernated when viewport fills
+        // Older offscreen HUD messages (mes 0 & mes 10) -> mes 0 MUST be hibernated when viewport fills
         const oldMes = createHudMessage(env.parentDoc, 0, { top: -800, intersecting: false });
         env.chatEl.appendChild(oldMes.mes);
+        const midMes = createHudMessage(env.parentDoc, 10, { top: 400, intersecting: true });
+        env.chatEl.appendChild(midMes.mes);
 
         // Active MVH viewport in latest message (mes 1) with 1 visible + 2 hidden sibling tabs (display: none)
         const latestMes = env.parentDoc.createElement('div');

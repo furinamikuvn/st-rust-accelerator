@@ -308,10 +308,12 @@ class IframeAssetHoister {
             hoistStyles: true,
             targetAllSrcdoc: false,
             useDisposableTailwindCompiler: true,
+            maxRewriteCacheEntries: 64,
             ...options,
         };
 
         this.isEnabled = true;
+        this.vaultClient = options.vaultClient || null;
         this.sheetRegistry = new SharedSheetRegistry(this.options.maxSharedSheets);
         this.sharedBlobCache = new Map();       // dataUriOrUrl -> blobUrl
         this.sharedScriptTextCache = new Map(); // srcUrl -> script blobUrl
@@ -319,6 +321,8 @@ class IframeAssetHoister {
         this.tailwindSheetCache = new Map();    // twSig -> CSSStyleSheet
         this.pendingTailwindWaiters = new Map();// twSig -> Set<HTMLIFrameElement>
         this.tailwindReadyListeners = new Set(); // fn(twSig, sheetKey)
+        this.simdRewriteCache = new Map();      // rawHash -> cached SIMD rewrite payload
+        this.simdRewriteInFlight = new Map();   // rawHash -> Promise<cached|null>
         this.iframePlans = new WeakMap();       // iframe -> { sheetKeys, tailwindSig, isTailwindProducer, styleHashesRemoved }
         this.processedDocs = new WeakSet();
         this.loadListeners = new WeakMap();     // iframe -> handler
@@ -341,7 +345,14 @@ class IframeAssetHoister {
             hoistedDataUriCount: 0,
             hoistedDataUriBytes: 0,
             fallbackStrictFrames: 0,
+            simdWorkerRewrites: 0,
+            simdCacheHits: 0,
+            jsFallbackRewrites: 0,
         };
+    }
+
+    setVaultClient(client) {
+        this.vaultClient = client || null;
     }
 
     init() {
@@ -384,6 +395,7 @@ class IframeAssetHoister {
     isTargetHudIframe(iframe, html = '') {
         if (!iframe || iframe.tagName !== 'IFRAME') return false;
         if (iframe.hasAttribute && iframe.hasAttribute('data-st-hoist-ignore')) return false;
+        if (iframe.hasAttribute && iframe.getAttribute('data-st-staging-wake') === '1') return false;
         if (this.options.targetAllSrcdoc) return true;
 
         const id = iframe.id || '';
@@ -539,10 +551,282 @@ class IframeAssetHoister {
         });
     }
 
+    _computeRawSrcdocHash(rawHtml) {
+        return `${rawHtml.length}:${fnv1a64Hex(rawHtml)}`;
+    }
+
+    _storeSimdRewriteCacheEntry(rawHash, entry) {
+        if (!rawHash || !entry) return;
+        if (this.simdRewriteCache.has(rawHash)) {
+            this.simdRewriteCache.delete(rawHash);
+        }
+        this.simdRewriteCache.set(rawHash, entry);
+        const cap = Math.max(1, Number(this.options.maxRewriteCacheEntries || 64));
+        while (this.simdRewriteCache.size > cap) {
+            const oldestKey = this.simdRewriteCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.simdRewriteCache.delete(oldestKey);
+        }
+    }
+
+    /**
+     * Pre-processes `rawHtml` asynchronously using Worker Rust SIMD (`REWRITE_SRCDOC`)
+     * and caches the parsed styles, data-URI blobs, and rewritten HTML by hash so
+     * subsequent staging / auto-wake `srcdoc` assignments bypass Main-Thread RegExp + `atob`.
+     *
+     * @param {string} rawHtml
+     * @returns {Promise<Object|null>}
+     */
+    async prepareSrcdocAsync(rawHtml) {
+        if (!this.isEnabled || !rawHtml || typeof rawHtml !== 'string') return null;
+        if (rawHtml.includes('data-st-hoist-bootstrap="1"')) return null;
+
+        const rawHash = this._computeRawSrcdocHash(rawHtml);
+        const existing = this.simdRewriteCache.get(rawHash);
+        if (existing) {
+            this.simdRewriteCache.delete(rawHash);
+            this.simdRewriteCache.set(rawHash, existing);
+            return existing;
+        }
+
+        if (this.simdRewriteInFlight.has(rawHash)) {
+            return this.simdRewriteInFlight.get(rawHash);
+        }
+
+        if (
+            !this.vaultClient ||
+            typeof this.vaultClient.rewriteSrcdoc !== 'function' ||
+            typeof this.vaultClient.isReady !== 'function' ||
+            !this.vaultClient.isReady()
+        ) {
+            return null;
+        }
+
+        const pending = (async () => {
+            try {
+                const res = await this.vaultClient.rewriteSrcdoc(rawHtml, {
+                    minStyleBytes: this.options.minStyleBytes,
+                    minDataUriBytes: this.options.minDataUriBytes,
+                    hoistStyles: this.options.hoistStyles,
+                    hoistDataUris: this.options.hoistDataUris,
+                    hoistTailwind: this.options.hoistTailwind,
+                });
+                if (!res || res.bypassed || !res.rewrittenHtmlBytes) {
+                    return null;
+                }
+
+                const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+                let rewrittenHtml = decoder
+                    ? decoder.decode(new Uint8Array(res.rewrittenHtmlBytes))
+                    : Buffer.from(res.rewrittenHtmlBytes).toString('utf8');
+
+                const placeholderToBlobUrl = [];
+                const resolvedDataUris = [];
+                const canCreateBlobUrl = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob !== 'undefined';
+
+                for (const d of (res.dataUris || [])) {
+                    let blobUrl = this.sharedBlobCache.get(d.cacheKey);
+                    if (!blobUrl && canCreateBlobUrl && d.decodedBytes) {
+                        const blob = new Blob([new Uint8Array(d.decodedBytes)], {
+                            type: d.mimeType || 'application/octet-stream',
+                        });
+                        blobUrl = URL.createObjectURL(blob);
+                        this._storeSharedBlobEntry(this.sharedBlobCache, d.cacheKey, blobUrl);
+                    }
+                    if (blobUrl && d.placeholder) {
+                        placeholderToBlobUrl.push([d.placeholder, blobUrl]);
+                        rewrittenHtml = rewrittenHtml.split(d.placeholder).join(blobUrl);
+                        resolvedDataUris.push({ rawLen: Number(d.rawLen || 0), cacheKey: d.cacheKey, blobUrl });
+                    }
+                }
+
+                const styles = (res.styles || []).map((s) => {
+                    let cssText = decoder
+                        ? decoder.decode(new Uint8Array(s.cssBytes))
+                        : Buffer.from(s.cssBytes).toString('utf8');
+                    for (let i = 0; i < placeholderToBlobUrl.length; i++) {
+                        const [ph, url] = placeholderToBlobUrl[i];
+                        if (cssText.includes(ph)) {
+                            cssText = cssText.split(ph).join(url);
+                        }
+                    }
+                    return { hash: s.hash, cssText };
+                });
+
+                const entry = {
+                    rawHash,
+                    rewrittenHtml,
+                    styles,
+                    hasTailwindCdn: Boolean(res.hasTailwindCdn),
+                    tailwindScriptSrc: res.tailwindScriptSrc || '',
+                    hasDynamicTailwindConfig: Boolean(res.hasDynamicTailwindConfig),
+                    tailwindClassSignature: res.tailwindClassSignature || 'empty',
+                    tailwindTokensText: res.tailwindTokensText || '',
+                    needsCanvasPatch: Boolean(res.needsCanvasPatch),
+                    dataUris: resolvedDataUris,
+                };
+
+                this._storeSimdRewriteCacheEntry(rawHash, entry);
+                this.stats.simdWorkerRewrites++;
+                return entry;
+            } catch (err) {
+                debugLog('Worker REWRITE_SRCDOC failed, keeping JS fast-path:', err);
+                return null;
+            } finally {
+                this.simdRewriteInFlight.delete(rawHash);
+            }
+        })();
+
+        this.simdRewriteInFlight.set(rawHash, pending);
+        return pending;
+    }
+
+    _resolveTailwindSlotReplacement(iframe, html, srcUrl, cachedInfo) {
+        const hasDynamicConfig = cachedInfo ? cachedInfo.hasDynamicTailwindConfig : /tailwind\.config\s*=/i.test(html);
+        const tokensText = cachedInfo ? cachedInfo.tailwindTokensText : extractTailwindClassInfo(html).tokensText;
+        const baseSig = cachedInfo ? cachedInfo.tailwindClassSignature : extractTailwindClassInfo(html).signature;
+        const twSig = hasDynamicConfig
+            ? `${baseSig}:cfg:${fnv1a64Hex(html.slice(0, 4096))}`
+            : baseSig;
+
+        const cachedKey = this.tailwindSheetCache.get(twSig);
+        if (cachedKey) {
+            this.stats.hoistedScriptsCount++;
+            this.stats.hoistedTailwindFrames++;
+            return {
+                twSig,
+                isProducer: false,
+                replacement: `<meta name="st-hoisted-tailwind" data-st-tw-sig="${twSig}">`,
+            };
+        }
+
+        if (SharedSheetRegistry.isSupported() && this.pendingTailwindWaiters.has(twSig)) {
+            this.pendingTailwindWaiters.get(twSig).add(iframe);
+            this.stats.hoistedScriptsCount++;
+            this.stats.hoistedTailwindFrames++;
+            return {
+                twSig,
+                isProducer: false,
+                replacement: `<meta name="st-hoisted-tailwind-pending" data-st-tw-sig="${twSig}">`,
+            };
+        }
+
+        const canUseDisposableCompiler =
+            this.options.useDisposableTailwindCompiler &&
+            !hasDynamicConfig &&
+            SharedSheetRegistry.isSupported() &&
+            typeof document !== 'undefined' &&
+            Boolean(document.body) &&
+            typeof document.createElement === 'function';
+
+        if (canUseDisposableCompiler) {
+            const waiters = new Set([iframe]);
+            this.pendingTailwindWaiters.set(twSig, waiters);
+            this.stats.hoistedScriptsCount++;
+            this.stats.hoistedTailwindFrames++;
+            this._launchDisposableTailwindCompiler(twSig, srcUrl, tokensText);
+            return {
+                twSig,
+                isProducer: false,
+                replacement: `<meta name="st-hoisted-tailwind-pending" data-st-tw-sig="${twSig}">`,
+            };
+        }
+
+        let isProducer = false;
+        if (SharedSheetRegistry.isSupported()) {
+            isProducer = true;
+            this.pendingTailwindWaiters.set(twSig, new Set());
+        }
+
+        const cachedBlobUrl = this.sharedScriptTextCache.get(srcUrl);
+        if (cachedBlobUrl) {
+            this.stats.sharedScriptBlobHits++;
+            return {
+                twSig,
+                isProducer,
+                replacement: `<script src="${cachedBlobUrl}"></script>`,
+            };
+        }
+
+        this.prefetchSharedScript(srcUrl).catch(() => {});
+        return {
+            twSig,
+            isProducer,
+            replacement: `<script src="${srcUrl}"></script>`,
+        };
+    }
+
+    _applyCachedSimdRewrite(iframe, cached, rawHtml) {
+        const plan = {
+            sheetKeys: [],
+            tailwindSig: null,
+            isTailwindProducer: false,
+            knownStylesAtSrcdoc: new Set(),
+        };
+
+        let html = cached.rewrittenHtml;
+
+        if (Array.isArray(cached.dataUris) && cached.dataUris.length > 0) {
+            for (let i = 0; i < cached.dataUris.length; i++) {
+                this.stats.hoistedDataUriCount++;
+                this.stats.hoistedDataUriBytes += cached.dataUris[i].rawLen || 0;
+            }
+        }
+
+        if (Array.isArray(cached.styles) && cached.styles.length > 0) {
+            const sheetsSupported = this.options.hoistStyles && SharedSheetRegistry.isSupported();
+            for (let i = 0; i < cached.styles.length; i++) {
+                const { hash, cssText } = cached.styles[i];
+                const metaPlaceholder = `<meta name="st-hoisted-style" data-st-sheet-hash="${hash}">`;
+                if (!html.includes(metaPlaceholder)) continue;
+
+                const entry = sheetsSupported ? this.sheetRegistry.getOrCreate(cssText) : null;
+                if (entry) {
+                    plan.sheetKeys.push(entry.key);
+                    if (entry.isHit) {
+                        this.stats.dedupedStyleSheets++;
+                        this.stats.dedupedStyleBytes += entry.bytes;
+                    } else {
+                        this.stats.uniqueStyleSheets++;
+                    }
+                    html = html.replace(metaPlaceholder, `<meta name="st-hoisted-style" data-st-sheet="${entry.key}">`);
+                } else {
+                    html = html.replace(metaPlaceholder, `<style>${cssText}</style>`);
+                }
+            }
+        }
+
+        if (this.options.hoistTailwind && cached.hasTailwindCdn && cached.tailwindScriptSrc) {
+            const slotMeta = `<meta name="st-hoisted-tailwind-slot" data-st-tw-src-hash="${fnv1a64Hex(cached.tailwindScriptSrc)}">`;
+            if (html.includes(slotMeta)) {
+                const twResult = this._resolveTailwindSlotReplacement(iframe, rawHtml, cached.tailwindScriptSrc, cached);
+                plan.tailwindSig = twResult.twSig;
+                plan.isTailwindProducer = twResult.isProducer;
+                html = html.replace(slotMeta, twResult.replacement);
+            }
+        }
+
+        if (plan.sheetKeys.length > 0 || plan.tailwindSig || cached.needsCanvasPatch) {
+            const bootstrapTag =
+                '<script data-st-hoist-bootstrap="1">try{var p=window.parent,fe=window.frameElement;p.__ST_RUST_HOIST_APPLY__&&p.__ST_RUST_HOIST_APPLY__(fe);p.__ST_RUST_CANVAS_PATCH_IFRAME__&&p.__ST_RUST_CANVAS_PATCH_IFRAME__(fe);}catch(_){}</script>';
+            if (/<head\b[^>]*>/i.test(html)) {
+                html = html.replace(/<head\b([^>]*)>/i, `<head$1>${bootstrapTag}`);
+            } else {
+                html = bootstrapTag + html;
+            }
+        }
+
+        this.iframePlans.set(iframe, plan);
+        this.attachLoadListener(iframe);
+        this.stats.hoistedIframes++;
+        this.stats.simdCacheHits++;
+        return html;
+    }
+
     /**
      * Processes incoming `srcdoc` HTML synchronously prior to iframe parsing:
-     * hoists large `<style>` blocks to `SharedSheetRegistry`, deduplicates/shares Tailwind JIT
-     * execution across concurrent/subsequent frames, and deduplicates heavy `data:` URIs.
+     * uses cached Rust SIMD rewrite results when available (bypassing Main-Thread RegExp/atob),
+     * or falls back to fast synchronous JS hoisting while warming the Worker cache asynchronously.
      *
      * @param {HTMLIFrameElement} iframe
      * @param {string} rawHtml
@@ -556,6 +840,23 @@ class IframeAssetHoister {
         if (hasStrictSandbox(iframe)) {
             this.stats.fallbackStrictFrames++;
             return rawHtml;
+        }
+
+        const rawHash = this._computeRawSrcdocHash(rawHtml);
+        const cachedSimd = this.simdRewriteCache.get(rawHash);
+        if (cachedSimd) {
+            this.simdRewriteCache.delete(rawHash);
+            this.simdRewriteCache.set(rawHash, cachedSimd);
+            return this._applyCachedSimdRewrite(iframe, cachedSimd, rawHtml);
+        }
+
+        this.stats.jsFallbackRewrites++;
+        if (
+            this.vaultClient &&
+            typeof this.vaultClient.isReady === 'function' &&
+            this.vaultClient.isReady()
+        ) {
+            this.prepareSrcdocAsync(rawHtml).catch(() => {});
         }
 
         const plan = {
@@ -1124,6 +1425,7 @@ class IframeAssetHoister {
             cachedUniqueSheets: this.sheetRegistry.totalEntries,
             cachedTailwindSheets: this.tailwindSheetCache.size,
             sharedBlobCount: this.sharedBlobCache.size + this.sharedScriptTextCache.size,
+            simdCacheSize: this.simdRewriteCache.size,
             ...this.stats,
         };
     }
@@ -1181,6 +1483,8 @@ class IframeAssetHoister {
         this.sharedScriptTextCache.clear();
         this.tailwindSheetCache.clear();
         this.pendingTailwindWaiters.clear();
+        this.simdRewriteCache.clear();
+        this.simdRewriteInFlight.clear();
         this.sheetRegistry.clear();
     }
 }

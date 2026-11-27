@@ -30,6 +30,10 @@ function isIframeNode(node) {
     return Boolean(node && (node.tagName === 'IFRAME' || node.nodeName === 'IFRAME'));
 }
 
+function isStagingWakeIframe(node) {
+    return Boolean(node && typeof node.getAttribute === 'function' && node.getAttribute('data-st-staging-wake') === '1');
+}
+
 function getChildrenList(node) {
     if (!node) return null;
     if (node.children && typeof node.children.length === 'number') return node.children;
@@ -92,7 +96,9 @@ function collectRelevantFromSubtree(rootNode, messagesSet, iframesSet) {
             messagesSet.add(cur);
         }
         if (isIframeNode(cur)) {
-            iframesSet.add(cur);
+            if (!isStagingWakeIframe(cur)) {
+                iframesSet.add(cur);
+            }
             // Iframe children live in their own document; no need to descend further.
             continue;
         }

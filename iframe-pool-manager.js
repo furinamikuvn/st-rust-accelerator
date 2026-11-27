@@ -1,21 +1,24 @@
 /**
- * Phase P14: Active `<iframe>` Pool Manager & Shadow DOM Cold Snapshot (`iframe-pool-manager.js`).
+ * Phase P14/P20: Active `<iframe>` Pool Manager & Invisible Double-Buffered Auto-Wake (`iframe-pool-manager.js`).
  *
- * Enforces an upper bound of `K` (default 2, matching `tavern_helper.render.depth`) live Blink
- * `<iframe>` Sub-Realms at any moment under `distance-lru` eviction. Older / offscreen HUD
- * iframes are safely stripped of listeners/observers, snapshotted (static HTML without `<script>`,
- * shared parent `CSSStyleSheet` via `adoptedStyleSheets`, and `<canvas>` bitmaps converted to
- * `<img>`), and replaced with `content-visibility: auto` open `ShadowRoot` hosts. Clicking any
- * hibernated HUD rehydrates an interactive `<iframe>` in `< 50 ms` while evicting the LRU slot.
+ * Enforces an upper bound of `K` (default 4, clamp 2..8) live Blink `<iframe>` Sub-Realms at any
+ * moment under `distance-lru` eviction. Offscreen HUD iframes are safely stripped of listeners/observers,
+ * snapshotted (static HTML without `<script>`, shared parent `CSSStyleSheet` via `adoptedStyleSheets`,
+ * and `<canvas>` bitmaps converted to `<img>`), and replaced with `content-visibility: auto` open
+ * `ShadowRoot` hosts with ZERO hibernation badge. Stopping scroll for `150 ms` (dwell) or
+ * `pointerenter` / `touchstart` / `focusin` triggers an invisible Double-Buffered Auto-Wake staging
+ * iframe and swaps atomically on `load` + `rAF` with `0 ms` white flash and `0` Document/Frame leaks.
  */
 
 import { fnv1a64Hex, getAccessibleContentDocument, hasStrictSandbox } from './iframe-asset-hoister.js';
 
-const DEFAULT_MAX_ACTIVE_SLOTS = 2;
-const MIN_POOL_SLOTS = 1;
-const MAX_POOL_SLOTS = 6;
+const DEFAULT_MAX_ACTIVE_SLOTS = 4;
+const MIN_POOL_SLOTS = 2;
+const MAX_POOL_SLOTS = 8;
 const DEFAULT_PINNED_COOLDOWN_MS = 5000;
 const DEFAULT_REHYDRATE_TARGET_MS = 50;
+const DEFAULT_DWELL_MS = 150;
+const DEFAULT_SWAP_TIMEOUT_MS = 1500;
 
 const SHADOW_SHELL_CSS = `
 :host {
@@ -32,26 +35,6 @@ const SHADOW_SHELL_CSS = `
   box-sizing: border-box;
   overflow: hidden;
   pointer-events: auto;
-}
-.st-rehydrate-pill {
-  position: absolute;
-  top: 6px;
-  right: 8px;
-  z-index: 2147483640;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(200, 162, 94, 0.55);
-  background: rgba(16, 18, 24, 0.86);
-  color: #f3dca8;
-  font-family: system-ui, -apple-system, sans-serif;
-  font-size: 11px;
-  line-height: 16px;
-  cursor: pointer;
-  opacity: 0.85;
-  transition: opacity 0.15s ease;
-}
-.st-rehydrate-pill:hover {
-  opacity: 1;
 }
 `;
 
@@ -130,6 +113,7 @@ function resolveIframeId(iframe, fallbackSeq) {
 function isPoolEligibleIframe(iframe, targetAllSrcdoc = false) {
     if (!iframe || iframe.tagName !== 'IFRAME') return false;
     if (iframe.hasAttribute && iframe.hasAttribute('data-st-hoist-ignore')) return false;
+    if (iframe.hasAttribute && iframe.getAttribute('data-st-staging-wake') === '1') return false;
     const id = String((iframe.getAttribute && iframe.getAttribute('id')) || iframe.id || '');
     const cls = String((iframe.getAttribute && iframe.getAttribute('class')) || iframe.className || '');
     if (id.startsWith('TH-message--') || cls.includes('hud-frame') || (iframe.hasAttribute && iframe.hasAttribute('data-st-hud'))) {
@@ -574,9 +558,11 @@ class IframePoolManager {
     /**
      * @param {Object} [options={}]
      * @param {string} [options.chatSelector='#chat']
-     * @param {number} [options.maxActiveSlots=2]
+     * @param {number} [options.maxActiveSlots=4]
      * @param {number} [options.pinnedCooldownMs=5000]
      * @param {number} [options.rehydrateTargetMs=50]
+     * @param {number} [options.dwellMs=150]
+     * @param {number} [options.swapTimeoutMs=1500]
      * @param {boolean} [options.targetAllSrcdoc=false]
      * @param {Object|null} [options.hoister=null]
      * @param {Object|null} [options.compositorGuard=null]
@@ -587,6 +573,8 @@ class IframePoolManager {
             chatSelector: '#chat',
             pinnedCooldownMs: DEFAULT_PINNED_COOLDOWN_MS,
             rehydrateTargetMs: DEFAULT_REHYDRATE_TARGET_MS,
+            dwellMs: DEFAULT_DWELL_MS,
+            swapTimeoutMs: DEFAULT_SWAP_TIMEOUT_MS,
             targetAllSrcdoc: false,
             ...options,
             maxActiveSlots: clampPoolSlots(options.maxActiveSlots ?? DEFAULT_MAX_ACTIVE_SLOTS),
@@ -604,6 +592,7 @@ class IframePoolManager {
         this.intersectionObserver = null;
         this.scrollHandler = null;
         this.scrollTimer = null;
+        this.isScrolling = false;
         this.reconcileScheduled = false;
         this.reconcileTimer = null;
         this.tailwindUnsubscribe = null;
@@ -611,8 +600,9 @@ class IframePoolManager {
         this.nextSeq = 1;
         // Keyed ONLY by live mounted iframe (entry removed completely upon dehydrate/removal)
         this.liveSlots = new Map();       // HTMLIFrameElement -> { iframeId, mesId, seq, lastUsedAt, pinnedUntil, isIntersecting, onLoad, onInteract, pendingTimer }
-        // Hibernated snapshot state keyed by string iframeId (NEVER retains iframe/Window/Document!)
-        this.snapshots = new Map();       // iframeId -> { record: SnapshotRecord, host, shadowRoot, restoreSpec, sheetKeys, tailwindSig, onClick }
+        // Hibernated snapshot state keyed by string iframeId (NEVER retains iframe/Window/Document outside active WAKING_STAGING!)
+        this.snapshots = new Map();       // iframeId -> { record, host, shadowRoot, restoreSpec, sheetKeys, tailwindSig, state, isIntersecting, dwellTimer, staging, wakePromise, listeners }
+        this.snapshotHosts = new WeakMap(); // host Element -> iframeId
         this.strictSkippedFrames = new WeakSet();
         this.shadowShellSheet = null;
 
@@ -626,6 +616,10 @@ class IframePoolManager {
             fallbackStrictSkipped: 0,
             snapshotsGenerated: 0,
             canvasBitmapsCaptured: 0,
+            autoWakesStarted: 0,
+            autoWakesCompleted: 0,
+            autoWakesAborted: 0,
+            whiteFlashSwaps: 0,
         };
     }
 
@@ -699,6 +693,27 @@ class IframePoolManager {
                         slot.lastUsedAt = now;
                     }
                     touched = true;
+                    continue;
+                }
+                const snapId = this.snapshotHosts.get(entry.target);
+                if (snapId) {
+                    const snap = this.snapshots.get(snapId);
+                    if (!snap) continue;
+                    const visible = !!(entry.isIntersecting && entry.intersectionRatio > 0);
+                    snap.isIntersecting = visible;
+                    if (visible) {
+                        if (snap.state === 'COLD_SHADOW' && !this.isScrolling) {
+                            this._scheduleDwellWake(snapId);
+                        }
+                    } else {
+                        if (snap.dwellTimer) {
+                            clearTimeout(snap.dwellTimer);
+                            snap.dwellTimer = null;
+                        }
+                        if (snap.state === 'WAKING_STAGING') {
+                            this.abortAutoWake(snapId, 'viewport-left');
+                        }
+                    }
                 }
             }
             if (touched) {
@@ -743,11 +758,25 @@ class IframePoolManager {
         if (!this.container || typeof this.container.addEventListener !== 'function') return;
         this.scrollHandler = () => {
             if (!this.isEnabled) return;
+            this.isScrolling = true;
+            for (const snap of this.snapshots.values()) {
+                if (snap.dwellTimer) {
+                    clearTimeout(snap.dwellTimer);
+                    snap.dwellTimer = null;
+                }
+            }
             if (this.scrollTimer) clearTimeout(this.scrollTimer);
             this.scrollTimer = setTimeout(() => {
                 this.scrollTimer = null;
+                this.isScrolling = false;
                 this._refreshViewportEstimates();
                 this.reconcilePool();
+                for (const [snapId, snap] of this.snapshots.entries()) {
+                    if (snap.state === 'COLD_SHADOW' && (snap.isIntersecting || this._estimateIntersecting(snap.host))) {
+                        snap.isIntersecting = true;
+                        this._scheduleDwellWake(snapId);
+                    }
+                }
             }, 40);
         };
         this.container.addEventListener('scroll', this.scrollHandler, { passive: true });
@@ -797,6 +826,28 @@ class IframePoolManager {
         return false;
     }
 
+    _detachSnapshotHostListeners(entry) {
+        if (!entry || !entry.host) return;
+        const host = entry.host;
+        if (entry.dwellTimer) {
+            clearTimeout(entry.dwellTimer);
+            entry.dwellTimer = null;
+        }
+        if (this.intersectionObserver) {
+            try { this.intersectionObserver.unobserve(host); } catch (_) {}
+        }
+        this.snapshotHosts.delete(host);
+        if (typeof host.removeEventListener === 'function') {
+            if (entry.listeners) {
+                for (const [evt, fn] of Object.entries(entry.listeners)) {
+                    if (fn) host.removeEventListener(evt, fn);
+                }
+            } else if (entry.onClick) {
+                host.removeEventListener('click', entry.onClick);
+            }
+        }
+    }
+
     _forgetDetachedSnapshotHost(host) {
         const iframeId = host && host.getAttribute ? host.getAttribute('data-st-iframe-id') : null;
         if (!iframeId) return;
@@ -805,9 +856,8 @@ class IframePoolManager {
         }
         const entry = this.snapshots.get(iframeId);
         if (entry && entry.host === host && !host.isConnected) {
-            if (entry.onClick && typeof host.removeEventListener === 'function') {
-                host.removeEventListener('click', entry.onClick);
-            }
+            this.abortAutoWake(iframeId, 'host-detached');
+            this._detachSnapshotHostListeners(entry);
             this.snapshots.delete(iframeId);
         }
     }
@@ -832,8 +882,11 @@ class IframePoolManager {
         for (const host of staleHosts) {
             const hostId = (host && host.getAttribute && host.getAttribute('data-st-iframe-id')) || iframeId;
             const entry = hostId ? this.snapshots.get(hostId) : null;
-            if (entry && entry.onClick && typeof host.removeEventListener === 'function') {
-                host.removeEventListener('click', entry.onClick);
+            if (hostId) {
+                this.abortAutoWake(hostId, 'host-replaced');
+            }
+            if (entry) {
+                this._detachSnapshotHostListeners(entry);
             }
             if (host && typeof host.remove === 'function') {
                 host.remove();
@@ -966,13 +1019,17 @@ class IframePoolManager {
     _isFrameReadyForSnapshot(iframe) {
         const doc = getAccessibleContentDocument(iframe);
         if (!doc || !doc.body) return false;
+        const slot = this.liveSlots.get(iframe);
+        if (slot && slot.needsUiRestore) {
+            return false;
+        }
         const hasSrcdoc = Boolean(
             iframe.hasAttribute &&
             iframe.hasAttribute('srcdoc') &&
             String(iframe.srcdoc || '').trim().length > 0
         );
         const docUrl = String(doc.URL || (doc.location && doc.location.href) || '');
-        if (hasSrcdoc && docUrl === 'about:blank') {
+        if (hasSrcdoc && (docUrl === 'about:blank' || (doc.readyState && doc.readyState !== 'complete'))) {
             return false;
         }
         const hasDomContent =
@@ -1245,7 +1302,7 @@ class IframePoolManager {
             originalSrcdocHash: fnv1a64Hex(restoreSpec.srcdoc || restoreSpec.src || htmlBody),
         };
 
-        // Construct static Shadow DOM host before detaching iframe
+        // Construct static Shadow DOM host before detaching iframe (ZERO .st-rehydrate-pill badge!)
         const host = document.createElement('div');
         host.className = 'st-shadow-snapshot-host';
         host.setAttribute('data-st-mesid', String(mesId));
@@ -1254,7 +1311,7 @@ class IframePoolManager {
         host.style.cssText =
             `display:block;position:relative;width:${width > 0 ? `${width}px` : '100%'};max-width:100%;` +
             `min-height:${height}px;contain:layout style;content-visibility:auto;` +
-            `contain-intrinsic-size:auto ${height}px;cursor:pointer;`;
+            `contain-intrinsic-size:auto ${height}px;`;
 
         let shadow = null;
         if (typeof host.attachShadow === 'function') {
@@ -1287,21 +1344,33 @@ class IframePoolManager {
                 bodyContainer.scrollTop = scrollTop;
             }
 
-            const pill = document.createElement('button');
-            pill.type = 'button';
-            pill.className = 'st-rehydrate-pill';
-            pill.textContent = '⚡ Ngủ đông · Click để bật HUD';
-            pill.setAttribute('aria-label', `Resume HUD ${iframeId}`);
-
             shadow.appendChild(bodyContainer);
-            shadow.appendChild(pill);
         }
 
+        const onPointerEnter = () => {
+            this.beginAutoWake(iframeId, 'pointerenter');
+        };
+        const onTouchStart = () => {
+            this.beginAutoWake(iframeId, 'touchstart');
+        };
+        const onFocusIn = () => {
+            this.beginAutoWake(iframeId, 'focusin');
+        };
         const onClick = (ev) => {
+            if (!this.snapshots.has(iframeId)) return;
             if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
             this.rehydrateSnapshot(iframeId);
         };
+        const listeners = {
+            pointerenter: onPointerEnter,
+            touchstart: onTouchStart,
+            focusin: onFocusIn,
+            click: onClick,
+        };
         if (typeof host.addEventListener === 'function') {
+            host.addEventListener('pointerenter', onPointerEnter, { passive: true });
+            host.addEventListener('touchstart', onTouchStart, { passive: true });
+            host.addEventListener('focusin', onFocusIn, { passive: true });
             host.addEventListener('click', onClick);
         }
 
@@ -1337,6 +1406,11 @@ class IframePoolManager {
             iframe.remove();
         }
 
+        this.snapshotHosts.set(host, iframeId);
+        if (this.intersectionObserver) {
+            this.intersectionObserver.observe(host);
+        }
+
         this.snapshots.set(iframeId, {
             record: snapshotRecord,
             host,
@@ -1344,6 +1418,12 @@ class IframePoolManager {
             restoreSpec,
             sheetKeys: [...assetInfo.sheetKeys],
             tailwindSig: assetInfo.tailwindSig,
+            state: 'COLD_SHADOW',
+            isIntersecting: false,
+            dwellTimer: null,
+            staging: null,
+            wakePromise: null,
+            listeners,
             onClick,
         });
 
@@ -1355,8 +1435,394 @@ class IframePoolManager {
         return snapshotRecord;
     }
 
+    _scheduleDwellWake(iframeId) {
+        const entry = this.snapshots.get(iframeId);
+        if (!entry || entry.state !== 'COLD_SHADOW' || !this.isEnabled) return;
+        if (entry.dwellTimer) {
+            clearTimeout(entry.dwellTimer);
+            entry.dwellTimer = null;
+        }
+        const dwellMs = Math.max(0, Number(this.options.dwellMs ?? DEFAULT_DWELL_MS));
+        entry.dwellTimer = setTimeout(() => {
+            entry.dwellTimer = null;
+            if (!this.isEnabled || this.isScrolling) return;
+            const cur = this.snapshots.get(iframeId);
+            if (!cur || cur !== entry || cur.state !== 'COLD_SHADOW') return;
+            if (cur.isIntersecting || this._estimateIntersecting(cur.host)) {
+                this.beginAutoWake(iframeId, 'viewport-dwell');
+            }
+        }, dwellMs);
+    }
+
+    _restoreIframeUiAndScroll(iframe, record) {
+        const doc = getAccessibleContentDocument(iframe);
+        if (!doc) return false;
+        if (doc.body && record.uiState) {
+            applyUiStateToRoot(doc.body, record.uiState, { isShadowSnapshot: false });
+        }
+        if (record.scrollTop > 0) {
+            try {
+                if (doc.scrollingElement) doc.scrollingElement.scrollTop = record.scrollTop;
+                else if (doc.body) doc.body.scrollTop = record.scrollTop;
+            } catch (_) {}
+        }
+        return true;
+    }
+
     /**
-     * Rehydrates a hibernated Shadow DOM Snapshot back into a live `<iframe>` (`< 50 ms`),
+     * Invisible Double-Buffered Auto-Wake state machine:
+     * `COLD_SHADOW -> WAKING_STAGING -> SWAPPING_COMMIT -> LIVE_ACTIVE`
+     * Builds an invisible (`opacity: 0; pointer-events: none; position: absolute`) staging `<iframe>`
+     * directly over the Shadow DOM snapshot host, waits for `load` + `uiState` restore + 1 `rAF`
+     * (capped by `swapTimeoutMs`), and atomically reveals the live iframe while removing the Shadow host.
+     *
+     * @param {string} iframeId
+     * @param {string} [trigger='viewport-dwell']
+     * @returns {Promise<HTMLIFrameElement|null>}
+     */
+    beginAutoWake(iframeId, trigger = 'viewport-dwell') {
+        if (!this.isEnabled || typeof document === 'undefined') return Promise.resolve(null);
+        const entry = this.snapshots.get(iframeId);
+        if (!entry) return Promise.resolve(null);
+        if (entry.state === 'WAKING_STAGING' && entry.wakePromise) {
+            return entry.wakePromise;
+        }
+        if (entry.state !== 'COLD_SHADOW') return Promise.resolve(null);
+
+        if (entry.dwellTimer) {
+            clearTimeout(entry.dwellTimer);
+            entry.dwellTimer = null;
+        }
+
+        const parent = entry.host && entry.host.parentNode;
+        if (!parent) return Promise.resolve(null);
+
+        entry.state = 'WAKING_STAGING';
+        this.stats.autoWakesStarted++;
+
+        const stagingState = {
+            iframe: null,
+            timeoutId: null,
+            rafId: null,
+            onLoad: null,
+            aborted: false,
+            committed: false,
+            trigger,
+            t0: nowMs(),
+            resolve: null,
+            origStyle: '',
+        };
+        entry.staging = stagingState;
+
+        const wakePromise = new Promise((resolve) => {
+            stagingState.resolve = resolve;
+        });
+        entry.wakePromise = wakePromise;
+
+        (async () => {
+            const { restoreSpec } = entry;
+            if (
+                this.hoister &&
+                typeof this.hoister.prepareSrcdocAsync === 'function' &&
+                restoreSpec.srcdoc &&
+                this.hoister.vaultClient &&
+                typeof this.hoister.vaultClient.isReady === 'function' &&
+                this.hoister.vaultClient.isReady()
+            ) {
+                await this.hoister.prepareSrcdocAsync(restoreSpec.srcdoc).catch(() => null);
+                if (stagingState.aborted || this.snapshots.get(iframeId) !== entry) {
+                    return;
+                }
+            }
+
+            const curParent = entry.host && entry.host.parentNode;
+            if (!curParent || stagingState.aborted) {
+                if (!stagingState.aborted) {
+                    this.abortAutoWake(iframeId, 'host-unparented');
+                }
+                return;
+            }
+
+            if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && curParent.style) {
+                try {
+                    if (window.getComputedStyle(curParent).position === 'static') {
+                        curParent.style.position = 'relative';
+                    }
+                } catch (_) {}
+            }
+
+            const stagingIframe = document.createElement('iframe');
+            for (const [attrName, attrVal] of Object.entries(restoreSpec.attrs || {})) {
+                try {
+                    stagingIframe.setAttribute(attrName, attrVal);
+                } catch (_) {}
+            }
+            stagingState.origStyle = (restoreSpec.attrs && restoreSpec.attrs.style) || '';
+            stagingIframe.setAttribute('data-st-staging-wake', '1');
+
+            const host = entry.host;
+            const topPx = Number(host.offsetTop || 0);
+            const leftPx = Number(host.offsetLeft || 0);
+            const wCss = host.offsetWidth ? `${host.offsetWidth}px` : (entry.record.width > 0 ? `${entry.record.width}px` : '100%');
+            const hCss = host.offsetHeight ? `${host.offsetHeight}px` : `${entry.record.height || 240}px`;
+            stagingIframe.style.cssText =
+                `${stagingState.origStyle ? `${stagingState.origStyle};` : ''}` +
+                `position:absolute;top:${topPx}px;left:${leftPx}px;width:${wCss};height:${hCss};` +
+                `opacity:0;pointer-events:none;z-index:1;`;
+
+            stagingState.iframe = stagingIframe;
+
+            let uiApplied = false;
+            const onLoad = () => {
+                if (stagingState.aborted || stagingState.committed) return;
+                if (!this._isFrameReadyForSnapshot(stagingIframe)) return;
+                uiApplied = this._restoreIframeUiAndScroll(stagingIframe, entry.record) || uiApplied;
+                if (this.hoister && typeof this.hoister.applyHoistedAssetsToIframe === 'function') {
+                    this.hoister.applyHoistedAssetsToIframe(stagingIframe);
+                }
+                const finishInFrame = () => {
+                    stagingState.rafId = null;
+                    if (!stagingState.aborted && !stagingState.committed) {
+                        this._commitStagingSwap(iframeId, stagingState);
+                    }
+                };
+                if (typeof requestAnimationFrame === 'function') {
+                    stagingState.rafId = requestAnimationFrame(finishInFrame);
+                } else {
+                    finishInFrame();
+                }
+            };
+            stagingState.onLoad = onLoad;
+            if (typeof stagingIframe.addEventListener === 'function') {
+                stagingIframe.addEventListener('load', onLoad);
+            }
+
+            const swapTimeoutMs = Math.max(50, Number(this.options.swapTimeoutMs ?? DEFAULT_SWAP_TIMEOUT_MS));
+            if (typeof setTimeout === 'function') {
+                stagingState.timeoutId = setTimeout(() => {
+                    stagingState.timeoutId = null;
+                    if (!stagingState.aborted && !stagingState.committed) {
+                        this._commitStagingSwap(iframeId, stagingState);
+                    }
+                }, swapTimeoutMs);
+            }
+
+            if (restoreSpec.srcdoc) {
+                stagingIframe.srcdoc = restoreSpec.srcdoc;
+            } else if (restoreSpec.src) {
+                stagingIframe.setAttribute('src', restoreSpec.src);
+            }
+            if (typeof curParent.insertBefore === 'function') {
+                curParent.insertBefore(stagingIframe, host.nextSibling || null);
+            } else if (typeof curParent.appendChild === 'function') {
+                curParent.appendChild(stagingIframe);
+            }
+            if (this.hoister && typeof this.hoister.attachLoadListener === 'function') {
+                this.hoister.attachLoadListener(stagingIframe);
+            }
+        })();
+
+        return wakePromise;
+    }
+
+    _commitStagingSwap(iframeId, stagingState) {
+        if (!stagingState || stagingState.aborted || stagingState.committed) return null;
+        stagingState.committed = true;
+
+        if (stagingState.timeoutId) {
+            clearTimeout(stagingState.timeoutId);
+            stagingState.timeoutId = null;
+        }
+        if (stagingState.rafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(stagingState.rafId);
+            stagingState.rafId = null;
+        }
+
+        const entry = this.snapshots.get(iframeId);
+        const stagingIframe = stagingState.iframe;
+        if (!entry || entry.staging !== stagingState || !stagingIframe || !stagingIframe.parentNode) {
+            if (stagingIframe) {
+                this._teardownStagingIframe(stagingIframe, stagingState.onLoad);
+            }
+            if (stagingState.resolve) stagingState.resolve(null);
+            return null;
+        }
+
+        if (stagingState.onLoad && typeof stagingIframe.removeEventListener === 'function') {
+            stagingIframe.removeEventListener('load', stagingState.onLoad);
+        }
+
+        entry.state = 'SWAPPING_COMMIT';
+        const frameReady = this._isFrameReadyForSnapshot(stagingIframe);
+        const uiRestoredNow = frameReady ? this._restoreIframeUiAndScroll(stagingIframe, entry.record) : false;
+
+        // Free space BEFORE promoting staging iframe so active count stays <= maxActiveSlots
+        while (this.liveSlots.size >= this.options.maxActiveSlots) {
+            const victim = this._selectSingleEvictionVictim();
+            if (!victim) break;
+            if (!this.dehydrateIframe(victim)) {
+                this._forgetLiveIframe(victim);
+                break;
+            }
+        }
+
+        // Atomic same-frame reveal & Shadow host teardown (0 ms white flash, no reparent reload)
+        if (typeof stagingIframe.removeAttribute === 'function') {
+            stagingIframe.removeAttribute('data-st-staging-wake');
+            if (stagingState.origStyle) {
+                stagingIframe.setAttribute('style', stagingState.origStyle);
+            } else {
+                stagingIframe.removeAttribute('style');
+            }
+        } else if (stagingIframe.style) {
+            stagingIframe.style.opacity = '1';
+            stagingIframe.style.pointerEvents = 'auto';
+        }
+
+        this._detachSnapshotHostListeners(entry);
+        if (entry.host) {
+            if (typeof entry.host.remove === 'function') {
+                entry.host.remove();
+            } else if (entry.host.parentNode && typeof entry.host.parentNode.removeChild === 'function') {
+                entry.host.parentNode.removeChild(entry.host);
+            }
+        }
+
+        const seq = this.nextSeq++;
+        const now = nowMs();
+        const savedRecord = entry.record;
+        const slot = {
+            iframeId,
+            mesId: savedRecord.mesId,
+            seq,
+            lastUsedAt: now,
+            pinnedUntil: now + this.options.pinnedCooldownMs,
+            isIntersecting: true,
+            needsUiRestore: !uiRestoredNow,
+            onLoad: null,
+            onInteract: null,
+            pendingTimer: null,
+        };
+        slot.onInteract = () => {
+            const t = nowMs();
+            slot.lastUsedAt = t;
+            slot.pinnedUntil = t + this.options.pinnedCooldownMs;
+        };
+        slot.onLoad = () => {
+            if (this._restoreIframeUiAndScroll(stagingIframe, savedRecord)) {
+                slot.needsUiRestore = false;
+            }
+        };
+        if (typeof stagingIframe.addEventListener === 'function') {
+            stagingIframe.addEventListener('load', slot.onLoad);
+            stagingIframe.addEventListener('pointerdown', slot.onInteract, { passive: true });
+            stagingIframe.addEventListener('mouseenter', slot.onInteract, { passive: true });
+        }
+        if (this.intersectionObserver) {
+            this.intersectionObserver.observe(stagingIframe);
+        }
+
+        this.liveSlots.set(stagingIframe, slot);
+        this.snapshots.delete(iframeId);
+
+        if (this.hoister && typeof this.hoister.applyHoistedAssetsToIframe === 'function') {
+            this.hoister.attachLoadListener(stagingIframe);
+            this.hoister.applyHoistedAssetsToIframe(stagingIframe);
+        }
+        if (this.compositorGuard && typeof this.compositorGuard.protectIframe === 'function') {
+            this.compositorGuard.protectIframe(stagingIframe);
+        }
+        if (this.canvasThrottler && typeof this.canvasThrottler.attachToIframe === 'function') {
+            this.canvasThrottler.attachToIframe(stagingIframe);
+        }
+
+        const elapsed = Number((nowMs() - stagingState.t0).toFixed(3));
+        this.stats.rehydrationsTotal++;
+        this.stats.autoWakesCompleted++;
+        this.stats.lastRehydrateMs = elapsed;
+        if (elapsed > this.stats.maxRehydrateMs) {
+            this.stats.maxRehydrateMs = elapsed;
+        }
+
+        if (stagingState.resolve) stagingState.resolve(stagingIframe);
+        return stagingIframe;
+    }
+
+    _teardownStagingIframe(iframe, onLoad) {
+        if (!iframe) return;
+        if (onLoad && typeof iframe.removeEventListener === 'function') {
+            iframe.removeEventListener('load', onLoad);
+        }
+        if (this.canvasThrottler && typeof this.canvasThrottler.detachFromIframe === 'function') {
+            this.canvasThrottler.detachFromIframe(iframe);
+        }
+        if (this.compositorGuard && typeof this.compositorGuard.unprotectIframe === 'function') {
+            this.compositorGuard.unprotectIframe(iframe);
+        }
+        if (this.hoister && typeof this.hoister.cleanupSubtree === 'function') {
+            this.hoister.cleanupSubtree(iframe);
+        }
+        try {
+            if (iframe.contentWindow && typeof iframe.contentWindow.stop === 'function') {
+                iframe.contentWindow.stop();
+            }
+        } catch (_) {}
+        try {
+            if (typeof iframe.removeAttribute === 'function') {
+                iframe.removeAttribute('srcdoc');
+            }
+            iframe.src = 'about:blank';
+        } catch (_) {}
+        if (typeof iframe.remove === 'function') {
+            iframe.remove();
+        } else if (iframe.parentNode && typeof iframe.parentNode.removeChild === 'function') {
+            iframe.parentNode.removeChild(iframe);
+        }
+    }
+
+    /**
+     * Cancels an in-flight `WAKING_STAGING` transition cleanly (`WAKING_STAGING -> COLD_SHADOW`)
+     * and disposes the hidden staging `<iframe>` with `0` Document/Frame leaks.
+     *
+     * @param {string} iframeId
+     * @param {string} [reason='aborted']
+     * @returns {boolean}
+     */
+    abortAutoWake(iframeId, reason = 'aborted') {
+        const entry = this.snapshots.get(iframeId);
+        if (!entry) return false;
+        if (entry.dwellTimer) {
+            clearTimeout(entry.dwellTimer);
+            entry.dwellTimer = null;
+        }
+        const staging = entry.staging;
+        if (!staging || staging.aborted || staging.committed) {
+            return false;
+        }
+        staging.aborted = true;
+        if (staging.timeoutId) {
+            clearTimeout(staging.timeoutId);
+            staging.timeoutId = null;
+        }
+        if (staging.rafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(staging.rafId);
+            staging.rafId = null;
+        }
+        if (staging.iframe) {
+            this._teardownStagingIframe(staging.iframe, staging.onLoad);
+            staging.iframe = null;
+        }
+        entry.staging = null;
+        entry.wakePromise = null;
+        entry.state = 'COLD_SHADOW';
+        this.stats.autoWakesAborted++;
+        debugLog(`Aborted auto-wake for ${iframeId}: ${reason}`);
+        if (staging.resolve) staging.resolve(null);
+        return true;
+    }
+
+    /**
+     * Rehydrates a hibernated Shadow DOM Snapshot synchronously back into a live `<iframe>`,
      * enforcing `maxActiveSlots` by dehydrating the LRU live slot first.
      *
      * @param {string|HTMLElement} hostOrIframeId
@@ -1374,6 +1840,10 @@ class IframePoolManager {
         const entry = this.snapshots.get(iframeId);
         if (!entry) return null;
 
+        if (entry.state === 'WAKING_STAGING') {
+            this.abortAutoWake(iframeId, 'sync-rehydrate');
+        }
+
         const t0 = nowMs();
 
         // Free space BEFORE mounting the restored iframe so active count stays <= maxActiveSlots
@@ -1386,10 +1856,8 @@ class IframePoolManager {
             }
         }
 
-        const { host, restoreSpec, record, onClick } = entry;
-        if (onClick && host && typeof host.removeEventListener === 'function') {
-            host.removeEventListener('click', onClick);
-        }
+        const { host, restoreSpec, record } = entry;
+        this._detachSnapshotHostListeners(entry);
 
         const iframe = document.createElement('iframe');
         for (const [attrName, attrVal] of Object.entries(restoreSpec.attrs || {})) {
@@ -1539,16 +2007,16 @@ class IframePoolManager {
             this._forgetLiveIframe(iframe);
         }
         this.liveSlots.clear();
-        for (const entry of this.snapshots.values()) {
-            if (entry.onClick && entry.host && typeof entry.host.removeEventListener === 'function') {
-                entry.host.removeEventListener('click', entry.onClick);
-            }
+        for (const [iframeId, entry] of Array.from(this.snapshots.entries())) {
+            this.abortAutoWake(iframeId, 'clear-snapshots');
+            this._detachSnapshotHostListeners(entry);
         }
         this.snapshots.clear();
     }
 
     destroy() {
         this.isEnabled = false;
+        this.isScrolling = false;
         if (this.unifiedUnsubscribe) {
             this.unifiedUnsubscribe();
             this.unifiedUnsubscribe = null;
@@ -1583,10 +2051,9 @@ class IframePoolManager {
         }
         this.liveSlots.clear();
 
-        for (const entry of this.snapshots.values()) {
-            if (entry.onClick && entry.host && typeof entry.host.removeEventListener === 'function') {
-                entry.host.removeEventListener('click', entry.onClick);
-            }
+        for (const [iframeId, entry] of Array.from(this.snapshots.entries())) {
+            this.abortAutoWake(iframeId, 'destroy');
+            this._detachSnapshotHostListeners(entry);
         }
         this.snapshots.clear();
         this.shadowShellSheet = null;
