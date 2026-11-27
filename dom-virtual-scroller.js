@@ -5,6 +5,8 @@
  * and subscribes to UnifiedChatObserver to eliminate layout thrashing & reflows.
  */
 
+const MAX_ESTIMATE_SAMPLE_HEIGHT = 800;
+
 function debugLog(message, ...args) {
     if (typeof window !== 'undefined' && window.__ST_RUST_DEBUG) {
         console.debug(`[ST-Rust] ${message}`, ...args);
@@ -336,11 +338,13 @@ class VirtualScroller {
     _recordMeasuredHeight(mesId, newHeight) {
         if (!Number.isFinite(newHeight) || newHeight <= 0) return undefined;
         const prev = this.heightCache.get(mesId);
+        const sample = Math.min(newHeight, MAX_ESTIMATE_SAMPLE_HEIGHT);
         if (prev === undefined) {
             this.measuredHeightCount++;
-            this.measuredHeightSum += newHeight;
+            this.measuredHeightSum += sample;
         } else {
-            this.measuredHeightSum += (newHeight - prev);
+            const prevSample = Math.min(prev, MAX_ESTIMATE_SAMPLE_HEIGHT);
+            this.measuredHeightSum += (sample - prevSample);
         }
         this.heightCache.set(mesId, newHeight);
         if (this.measuredHeightCount > 0) {
@@ -417,20 +421,21 @@ class VirtualScroller {
             }
             if (!Number.isFinite(newHeight) || newHeight <= 0) continue;
 
-            const prevEstimate = this.dynamicEstimatedHeight;
             const prevHeight = this._recordMeasuredHeight(mesId, newHeight);
-            const baseHeight = prevHeight !== undefined ? prevHeight : prevEstimate;
-            const delta = newHeight - baseHeight;
-
-            if (delta !== 0) {
-                anyChanged = true;
-                const itemTop = itemTopById.get(mesId);
-                const isAboveViewport =
-                    (itemTop !== undefined && (itemTop + baseHeight <= scrollTop + 2 || itemTop < scrollTop)) ||
-                    (this.visibleRange && mesId < this.visibleRange.start);
-                if (!this.pendingBottomAnchor && scrollTop > 0 && isAboveViewport) {
-                    scrollTopDelta += delta;
+            if (prevHeight !== undefined) {
+                const delta = newHeight - prevHeight;
+                if (delta !== 0) {
+                    anyChanged = true;
+                    const itemTop = itemTopById.get(mesId);
+                    const isAboveViewport =
+                        (itemTop !== undefined && (itemTop + prevHeight <= scrollTop + 2 || itemTop < scrollTop)) ||
+                        (this.visibleRange && mesId < this.visibleRange.start);
+                    if (!this.pendingBottomAnchor && scrollTop > 0 && isAboveViewport) {
+                        scrollTopDelta += delta;
+                    }
                 }
+            } else {
+                anyChanged = true;
             }
         }
 
@@ -494,7 +499,7 @@ class VirtualScroller {
                                 this.messageNodes.delete(mesId);
                                 const prev = this.heightCache.get(mesId);
                                 if (prev !== undefined) {
-                                    this.measuredHeightSum = Math.max(0, this.measuredHeightSum - prev);
+                                    this.measuredHeightSum = Math.max(0, this.measuredHeightSum - Math.min(prev, MAX_ESTIMATE_SAMPLE_HEIGHT));
                                     this.measuredHeightCount = Math.max(0, this.measuredHeightCount - 1);
                                 }
                                 this.heightCache.delete(mesId);
@@ -585,7 +590,7 @@ class VirtualScroller {
                     this.messageNodes.delete(mesId);
                     const prev = this.heightCache.get(mesId);
                     if (prev !== undefined) {
-                        this.measuredHeightSum = Math.max(0, this.measuredHeightSum - prev);
+                        this.measuredHeightSum = Math.max(0, this.measuredHeightSum - Math.min(prev, MAX_ESTIMATE_SAMPLE_HEIGHT));
                         this.measuredHeightCount = Math.max(0, this.measuredHeightCount - 1);
                     }
                     this.heightCache.delete(mesId);
@@ -602,7 +607,7 @@ class VirtualScroller {
                     this.detachedNodes.delete(prevNode);
                     const prev = this.heightCache.get(mesId);
                     if (prev !== undefined) {
-                        this.measuredHeightSum = Math.max(0, this.measuredHeightSum - prev);
+                        this.measuredHeightSum = Math.max(0, this.measuredHeightSum - Math.min(prev, MAX_ESTIMATE_SAMPLE_HEIGHT));
                         this.measuredHeightCount = Math.max(0, this.measuredHeightCount - 1);
                     }
                     this.heightCache.delete(mesId);

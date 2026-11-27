@@ -1,12 +1,12 @@
 {
-    "display_name": "ST Rust Accelerator v3 (4-Layer Browser Hypervisor)",
+    "display_name": "ST Rust Accelerator v4 (Dual-Gear Zero-ROM Rust Hypervisor)",
     "loading_order": 1,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "Nukumizu & Tawa",
-    "version": "3.0.0",
+    "version": "4.0.0",
     "homePage": "https://github.com/furinamikuvn/st-rust-accelerator",
-    "description": "4-Layer Client-Side Hypervisor for SillyTavern: Streaming Rust WASM (<=8 MiB) + Web Worker OPFS Zstd Cold Vault, Unicode Aho-Corasick Worldbook + Singleflight Tokenizer Cache, Asset Hoister (Shared CSSStyleSheet & Tailwind v4 Dedup), Active Iframe Pool + Shadow DOM Cold Snapshot, Deep CSS Compositor Guard & Canvas Throttler."
+    "description": "Dual-Gear Zero-ROM Rust Hypervisor for SillyTavern: Gear 2 Read-Only Rust Native (rayon+mmap) + Gear 1 Pure WASM simd128, 0 B ROM In-Memory LZ4 Ring Arena (<= 32 MiB), UnifiedChatObserver + ResizeObserver Scroller + Iframe-Only CanvasThrottler, SIMD srcdoc Hoister + 4-Slot Invisible Auto-Wake Pool, WORLDINFO_ENTRIES_LOADED Active Pre-Filter, Single-Active-Chat Heap & Fail-Closed SHA-256."
 }

@@ -760,9 +760,9 @@ async function runRedTeamE2E() {
         assert.ok(env.doc.getElementById('st-rust-toggle-compositor'), 'Switch 5 must exist');
         assert.ok(env.doc.getElementById('st-rust-toggle-canvas'), 'Switch 6 must exist');
 
-        // Verify Client-Side Engine status badge even when optional N-API server plugin returns 404
+        // Verify Gear 1 Pure WASM SIMD status badge even when optional N-API server plugin returns 404
         const serverBadge = env.doc.getElementById('st-rust-server-badge');
-        assert.ok(serverBadge.textContent.includes('Client-Side Browser Engine Active'), `Badge must advertise Client-Side Engine Active, got "${serverBadge.textContent}"`);
+        assert.ok(serverBadge.textContent.includes('Gear 1: Pure WASM SIMD (Zero-ROM)'), `Badge must advertise Gear 1 Pure WASM SIMD (Zero-ROM), got "${serverBadge.textContent}"`);
 
         // Verify slot number input updates IframePoolManager
         const slotsInput = env.doc.getElementById('st-rust-pool-max-slots');
@@ -797,11 +797,11 @@ async function runRedTeamE2E() {
         console.log('Test 3 PASS');
     }
 
-    // ─── Test 4: Manifest v3.0.0 & Zero Core Modification Audit ───
-    console.log('--- Test 4: Manifest v3.0.0 & SillyTavern Core Cleanliness Audit ---');
+    // ─── Test 4: Manifest v4.0.0 & Zero Core Modification Audit ───
+    console.log('--- Test 4: Manifest v4.0.0 & SillyTavern Core Cleanliness Audit ---');
     {
         const manifest = JSON.parse(fs.readFileSync(path.resolve('./manifest.json'), 'utf8'));
-        assert.strictEqual(manifest.version, '3.0.0');
+        assert.strictEqual(manifest.version, '4.0.0');
         assert.strictEqual(manifest.js, 'index.js');
         assert.strictEqual(manifest.css, 'style.css');
         assert.strictEqual(typeof UnifiedChatObserver, 'function');

@@ -1129,30 +1129,30 @@ function installSettingsDrawer() {
     drawer.className = 'inline-drawer st-rust-drawer';
     drawer.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>🚀 ST Rust Accelerator v3.0 (4-Layer Browser Hypervisor)</b>
+            <b>🚀 ST Rust Accelerator v4.0.0 (Dual-Gear Zero-ROM Rust Hypervisor)</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content" style="padding: 10px; font-size: 0.9em; display: none;">
             <div class="st-rust-v3-panel">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 6px;">
                     <span><b>Runtime Engine:</b></span>
-                    <span id="st-rust-server-badge" style="padding: 3px 8px; border-radius: 4px; background: #15803d; color: #fff; font-size: 0.82em; font-weight: bold;">100% Client-Side Browser Engine Active</span>
+                    <span id="st-rust-server-badge" style="padding: 3px 8px; border-radius: 4px; background: #15803d; color: #fff; font-size: 0.82em; font-weight: bold;">🟢 Gear 1: Pure WASM SIMD (Zero-ROM)</span>
                 </div>
                 <div id="st-rust-server-desc" style="font-size: 0.82em; opacity: 0.88; line-height: 1.4;">
-                    Chế độ chuẩn v3 chạy hoàn toàn trong trình duyệt (WASM Streaming + Worker OPFS Vault + Iframe Pool). Đang kiểm tra tùy chọn N-API Server Addon...
+                    1-Click Pure WASM simd128 + In-Memory LZ4 Ring Arena (&lt;= 32 MiB, 0.00 MB ROM). Đang dò tùy chọn Server Plugin Gear 2...
                 </div>
             </div>
 
             <div class="st-rust-v3-toggle-row">
                 <label class="st-rust-v3-toggle-label">
                     <input type="checkbox" id="st-rust-toggle-interceptor" ${isInterceptorEnabled ? 'checked' : ''}>
-                    <span><b>1. Streaming Scrubber, OPFS Vault &amp; Token Cache</b></span>
+                    <span><b>1. Dual-Gear Stream, In-Memory LZ4 Arena &amp; Token Cache</b></span>
                 </label>
-                <label style="display: flex; align-items: center; gap: 4px; font-size: 0.85em;" title="Chuẩn nén OPFS Vault (.stv3): Zstd (nhỏ nhất) hoặc LZ4 (nén/giải nén nhanh nhất)">
+                <label style="display: flex; align-items: center; gap: 4px; font-size: 0.85em;" title="Chuẩn nén In-Memory Ring Arena: LZ4 (mặc định v4 >2 GB/s) hoặc Zstd (tương thích)">
                     <span>Codec:</span>
                     <select id="st-rust-codec-select" style="padding: 2px 6px; border-radius: 4px; background: rgba(15,23,42,0.85); color: inherit; border: 1px solid rgba(148,163,184,0.35);">
-                        <option value="zstd" ${vaultClient.codecPreference === 'zstd' ? 'selected' : ''}>Zstd</option>
                         <option value="lz4" ${vaultClient.codecPreference === 'lz4' ? 'selected' : ''}>LZ4</option>
+                        <option value="zstd" ${vaultClient.codecPreference === 'zstd' ? 'selected' : ''}>Zstd</option>
                     </select>
                 </label>
             </div>
@@ -1160,21 +1160,21 @@ function installSettingsDrawer() {
             <div class="st-rust-v3-toggle-row">
                 <label class="st-rust-v3-toggle-label">
                     <input type="checkbox" id="st-rust-toggle-scroller" ${isScrollerEnabled ? 'checked' : ''}>
-                    <span><b>2. DOM Virtual Scroller</b> <small style="opacity: 0.8;">(Cửa sổ 18 tin)</small></span>
+                    <span><b>2. ResizeObserver Virtual Scroller</b> <small style="opacity: 0.8;">(18 tin + Anchoring)</small></span>
                 </label>
             </div>
 
             <div class="st-rust-v3-toggle-row">
                 <label class="st-rust-v3-toggle-label">
                     <input type="checkbox" id="st-rust-toggle-hoister" ${isAssetHoisterEnabled ? 'checked' : ''}>
-                    <span><b>3. Iframe Asset Hoister</b> <small style="opacity: 0.8;">(Shared CSSStyleSheet &amp; Tailwind)</small></span>
+                    <span><b>3. SIMD Hoister &amp; Shared CSSStyleSheet</b></span>
                 </label>
             </div>
 
             <div class="st-rust-v3-toggle-row">
                 <label class="st-rust-v3-toggle-label">
                     <input type="checkbox" id="st-rust-toggle-pool" ${isIframePoolEnabled ? 'checked' : ''}>
-                    <span><b>4. Active Iframe Pool &amp; Shadow Snapshot</b></span>
+                    <span><b>4. 4-Slot Invisible Auto-Wake Pool</b></span>
                 </label>
                 <label style="display: flex; align-items: center; gap: 4px; font-size: 0.85em;" title="Số iframe sống tối đa (2..8)">
                     <span>Slots:</span>
@@ -1192,23 +1192,25 @@ function installSettingsDrawer() {
             <div class="st-rust-v3-toggle-row" style="margin-bottom: 12px;">
                 <label class="st-rust-v3-toggle-label">
                     <input type="checkbox" id="st-rust-toggle-canvas" ${isCanvasThrottlerEnabled ? 'checked' : ''}>
-                    <span><b>6. Deep Canvas Smart Throttler</b></span>
+                    <span><b>6. Iframe-Only CanvasThrottler</b> <small style="opacity: 0.8;">(120Hz UI Guard)</small></span>
                 </label>
             </div>
 
             <div class="st-rust-v3-panel" style="margin-bottom: 12px;">
-                <div style="font-weight: bold; margin-bottom: 6px; color: #38bdf8;">📊 Telemetry Đo Lường Thực Tế (100% Runtime):</div>
+                <div style="font-weight: bold; margin-bottom: 6px; color: #38bdf8;">📊 Telemetry Đo Lường Thực Tế v4.0.0 (100% Runtime):</div>
                 <div class="st-rust-v3-telemetry-grid">
                     <div>• Dữ liệu cắt tỉa: <b id="st-rust-stat-stripped" style="color: #4ade80;">0.00 MB</b></div>
                     <div>• Card / Chat bóc tách: <b id="st-rust-stat-cards">0 / 0</b></div>
-                    <div class="st-rust-v3-telemetry-span2">• Cold Vault: <b id="st-rust-stat-vault" style="color: #4ade80;">Chờ khởi tạo</b></div>
+                    <div class="st-rust-v3-telemetry-span2">• ROM Disk Used (OPFS/IDB): <b id="st-rust-stat-rom" style="color: #4ade80;">0.00 MB (0 B)</b></div>
+                    <div class="st-rust-v3-telemetry-span2">• In-Memory LZ4 Ring Arena: <b id="st-rust-stat-vault" style="color: #4ade80;">Chờ khởi tạo</b></div>
                     <div class="st-rust-v3-telemetry-span2">• Re-hydration Guard: <b id="st-rust-stat-rehydration" style="color: #38bdf8;">0</b></div>
-                    <div class="st-rust-v3-telemetry-span2">• Aho-Corasick API Cache &amp; Token Cache: <b id="st-rust-stat-worldbook" style="color: #a78bfa;">0</b></div>
-                    <div class="st-rust-v3-telemetry-span2">• Asset Hoister &amp; Iframe Pool: <b id="st-rust-stat-hoister-pool" style="color: #fbbf24;">0</b></div>
+                    <div class="st-rust-v3-telemetry-span2">• Worldbook Active Pre-Filter &amp; Token Cache: <b id="st-rust-stat-worldbook" style="color: #a78bfa;">0</b></div>
+                    <div class="st-rust-v3-telemetry-span2">• SIMD Hoister &amp; 4-Slot Invisible Auto-Wake Pool: <b id="st-rust-stat-hoister-pool" style="color: #fbbf24;">0</b></div>
+                    <div class="st-rust-v3-telemetry-span2">• UnifiedChatObserver: <b id="st-rust-stat-observer" style="color: #38bdf8;">0 subs, 0 text-stream skipped</b></div>
                     <div>• DOM #chat: <b id="st-rust-stat-dom">0</b></div>
-                    <div>• WASM Core: <b id="st-rust-stat-wasm" style="color: #4ade80;">Đang nạp</b></div>
+                    <div>• WASM simd128: <b id="st-rust-stat-wasm" style="color: #4ade80;">Đang nạp</b></div>
                     <div>• Compositor Guard: <b id="st-rust-stat-hud" style="color: #4ade80;">0</b></div>
-                    <div>• Canvas Mode: <b id="st-rust-stat-canvas-mode" style="color: #38bdf8;">NONE</b></div>
+                    <div>• Canvas Throttler: <b id="st-rust-stat-canvas-mode" style="color: #38bdf8;">NONE (Iframe-Only rAF)</b></div>
                     <div class="st-rust-v3-telemetry-span2">• Frame Canvas tiết kiệm: <b id="st-rust-stat-frames-saved" style="color: #4ade80;">0 frames</b></div>
                 </div>
             </div>
@@ -1323,7 +1325,7 @@ function installSettingsDrawer() {
     });
 
     checkServerStatus();
-    debugLog('Settings drawer v3.0 installed.');
+    debugLog('Settings drawer v4.0.0 installed.');
 }
 
 /**
@@ -1333,10 +1335,12 @@ function updateTelemetryUI() {
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
     const elStripped = document.getElementById('st-rust-stat-stripped');
     const elCards = document.getElementById('st-rust-stat-cards');
+    const elRom = document.getElementById('st-rust-stat-rom');
     const elVault = document.getElementById('st-rust-stat-vault');
     const elRehydration = document.getElementById('st-rust-stat-rehydration');
     const elWorldbook = document.getElementById('st-rust-stat-worldbook');
     const elHoisterPool = document.getElementById('st-rust-stat-hoister-pool');
+    const elObserver = document.getElementById('st-rust-stat-observer');
     const elDom = document.getElementById('st-rust-stat-dom');
     const elWasm = document.getElementById('st-rust-stat-wasm');
     const elHud = document.getElementById('st-rust-stat-hud');
@@ -1350,13 +1354,19 @@ function updateTelemetryUI() {
     const tcStats = tokenCacheGuard.getStats();
     const hoistStats = assetHoisterInstance ? assetHoisterInstance.getStats() : null;
     const poolStats = iframePoolInstance ? iframePoolInstance.getStats() : null;
+    const obsStats = unifiedObserverInstance ? unifiedObserverInstance.getStats() : null;
 
     if (elStripped) elStripped.textContent = `${(totalStrippedBytes / (1024 * 1024)).toFixed(2)} MB`;
     if (elCards) elCards.textContent = `${totalInterceptedCards} cards / ${totalInterceptedChats} chats`;
+    if (elRom) {
+        const romBytes = Number(vStats.romBytesUsed || 0);
+        const romMb = (romBytes / (1024 * 1024)).toFixed(2);
+        elRom.textContent = `${romMb} MB (${romBytes} B)`;
+    }
     if (elWasm) {
         const linearMiB = ((vStats.linearMemoryBytes || 0) / (1024 * 1024)).toFixed(2);
         elWasm.textContent = vStats.ready
-            ? `Worker WASM (${linearMiB} MiB, 1 instance)`
+            ? `Worker WASM simd128 (${linearMiB} MiB, 0 Main-Thread WASM)`
             : (vStats.degraded ? 'Fallback JS' : 'Đang nạp');
     }
 
@@ -1391,12 +1401,18 @@ function updateTelemetryUI() {
         const hDedup = hoistStats ? hoistStats.dedupedStyleSheets : 0;
         const hUnique = hoistStats ? hoistStats.cachedUniqueSheets : 0;
         const hTw = hoistStats ? hoistStats.hoistedTailwindFrames : 0;
+        const hSimd = hoistStats ? ((hoistStats.simdWorkerRewrites || 0) + (hoistStats.simdCacheHits || 0)) : 0;
         const pLive = poolStats ? poolStats.activeLiveIframes : 0;
         const pMax = poolStats ? poolStats.maxActiveSlots : 4;
         const pSnap = poolStats ? poolStats.hibernatedSnapshots : 0;
+        const pAutoWakes = poolStats ? (poolStats.autoWakesCompleted || 0) : 0;
         const pMs = poolStats ? Number(poolStats.lastRehydrateMs || 0).toFixed(1) : '0.0';
         elHoisterPool.textContent =
-            `CSS ${hDedup} (${hUnique} uniq) | TW ${hTw} | Pool ${pLive}/${pMax} live (${pSnap} shadow, ${pMs} ms)`;
+            `CSS ${hDedup} (${hUnique} uniq) | TW ${hTw} | SIMD ${hSimd} | Pool ${pLive}/${pMax} live (${pSnap} shadow, autoWakes ${pAutoWakes}, 0 badge, ${pMs} ms)`;
+    }
+
+    if (elObserver && obsStats) {
+        elObserver.textContent = `${obsStats.subscriberCount} subs, ${obsStats.skippedTextStreamMutations} text-stream skipped`;
     }
 
     if (inputPoolSlots && poolStats && document.activeElement !== inputPoolSlots) {
@@ -1422,7 +1438,7 @@ function updateTelemetryUI() {
 
     if (canvasThrottlerInstance) {
         const canStats = canvasThrottlerInstance.getStats();
-        if (elCanvasMode) elCanvasMode.textContent = canStats.currentMode;
+        if (elCanvasMode) elCanvasMode.textContent = `${canStats.currentMode} (Iframe-Only rAF)`;
         if (elFramesSaved) elFramesSaved.textContent = `${canStats.totalFramesSaved} frames`;
     }
 }
@@ -1433,6 +1449,8 @@ function updateTelemetryUI() {
 async function checkServerStatus() {
     const vStats = vaultClient.getStats();
     const backendLabel = vStats.storageBackend || 'memory';
+    const capMiB = Math.round((vStats.arenaMaxBytes || vStats.opfsMaxCompressedBytes || 32 * 1024 * 1024) / (1024 * 1024));
+    const romMb = ((vStats.romBytesUsed || 0) / (1024 * 1024)).toFixed(2);
     const badge = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
         ? document.getElementById('st-rust-server-badge')
         : null;
@@ -1442,7 +1460,7 @@ async function checkServerStatus() {
 
     if (badge) {
         badge.style.background = '#15803d';
-        badge.textContent = '🟢 Gear 1: 100% Client-Side Browser Engine Active (0 B ROM)';
+        badge.textContent = '🟢 Gear 1: Pure WASM SIMD (Zero-ROM)';
     }
 
     const state = await probeDualGearStatus({ force: true });
@@ -1450,11 +1468,11 @@ async function checkServerStatus() {
 
     badge.style.background = '#15803d';
     if (state.gear === 2 && state.rustReady) {
-        badge.textContent = `🟢 Gear 2: Turbo Rust Native v${state.version || '4.0.0'} (Read-Only) + WASM SIMD`;
-        desc.textContent = `Dual-Gear Active: Read-Only rayon+mmap (${state.probeMs} ms probe, fast hits: ${state.charactersAllFastHits}) + Worker ${backendLabel} LZ4 Arena (0 B ROM).`;
+        badge.textContent = '🟢 Gear 2: Turbo Rust Native (Read-Only) + WASM SIMD';
+        desc.textContent = `Read-Only rayon+mmap v${state.version || '4.0.0'} (${state.probeMs} ms probe, fast hits: ${state.charactersAllFastHits}) + Worker ${backendLabel} LZ4 Ring Arena (<= ${capMiB} MiB, ${romMb} MB ROM).`;
     } else {
-        badge.textContent = '🟢 Gear 1: 100% Client-Side Browser Engine Active (0 B ROM)';
-        desc.textContent = `Chạy độc lập 100% trên trình duyệt (Worker ${backendLabel} LZ4 Arena, 0 B ROM, fallback: ${state.fallbackReason || 'server-offline'}).`;
+        badge.textContent = '🟢 Gear 1: Pure WASM SIMD (Zero-ROM)';
+        desc.textContent = `1-Click Pure WASM simd128 + <= ${capMiB} MiB LZ4 Ring Arena (${romMb} MB ROM, fallback: ${state.fallbackReason || 'server-offline'}).`;
     }
     return state;
 }
@@ -2130,6 +2148,7 @@ async function initExtension() {
                 probeDualGearStatus,
                 getDualGearState,
                 getStats: () => ({
+                    version: '4.0.0',
                     wasmReady: vaultClient.isReady(),
                     mainThreadWasmLoaded: false,
                     dualGear: getDualGearState(),

@@ -1,10 +1,11 @@
 /**
- * Live SillyTavern Server + Real Chrome CDP A/B & E2E Verification (`benchmarks/live_st_cdp.mjs`)
+ * Live SillyTavern Server + Real Chrome CDP A/B & Gate G3 Verification (`benchmarks/live_st_cdp.mjs`)
  *
  * Boots REAL `D:\ST\SillyTavern\server.js` (Zero Core Modification) and connects headless Chrome via CDP
- * in TWO consecutive passes for true A/B comparison:
+ * across THREE isolated passes for true v4.0.0 Gate G3 A/B verification:
  *   - Pass 1 (BASELINE): `third-party/st-rust-accelerator` disabled via `extension_settings.disabledExtensions`
- *   - Pass 2 (OPTIMIZED): `st-rust-accelerator` v3.0.0 enabled + full functional & SHA-256 verification
+ *   - Pass 2 (GEAR 2): `st-rust-accelerator` v4.0.0 enabled (Read-Only Rust Native `rayon`+`mmap` + Worker WASM simd128, 0 B ROM)
+ *   - Pass 3 (GEAR 1 FALLBACK): Server plugin temporarily hidden -> 1-Click Pure Client WASM simd128 (0 B ROM)
  *
  * Zero User Data Mutation Guarantee:
  *   Snapshots real character PNGs, chats, and `settings.json` into `os.tmpdir()` before starting
@@ -25,6 +26,7 @@ const { resolveGenshinCardFixture, resolveHeavyChatWithMvh } = require('../test-
 
 const CHROME_PATH = process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const ST_ROOT = 'D:/ST/SillyTavern';
+const ST_PLUGIN_DEST = path.join(ST_ROOT, 'plugins', 'st-rust-accelerator');
 const ST_USER_DIR = path.join(ST_ROOT, 'data/default-user');
 const ST_SETTINGS_PATH = path.join(ST_USER_DIR, 'settings.json');
 const CHAR_DIR = path.join(ST_USER_DIR, 'characters');
@@ -34,7 +36,10 @@ const GENSHIN_FIXTURE = resolveGenshinCardFixture({ charactersDir: CHAR_DIR, cha
 const HEAVY_MVH_FIXTURE = resolveHeavyChatWithMvh({ chatsDir: CHATS_DIR });
 
 const TEYVAT_AVATAR = GENSHIN_FIXTURE.avatar;
-const MUSHOKU_AVATAR = '【Mira】Thất Nghiệp Chuyển Sinh[mushokutensei] V2.7.png';
+const MUSHOKU_CANDIDATES = [
+    'Mushoku Tensei 1.0.1丨AvarsiSkull Dịch.png',
+    '【Mira】Thất Nghiệp Chuyển Sinh[mushokutensei] V2.7.png',
+];
 const MIRA_VANDAO_AVATAR = '【Mira】Vấn Đạo.png';
 const TEYVAT_CHAT_NAME = GENSHIN_FIXTURE.chatName;
 const TEYVAT_CHAT_PATH = GENSHIN_FIXTURE.chatPath;
@@ -180,9 +185,28 @@ function findChatRelativeName(avatar, partialName) {
     const charFolderName = avatar.replace(/\.png$/i, '');
     const dir = path.join(CHATS_DIR, charFolderName);
     if (!fs.existsSync(dir)) return null;
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'));
-    const hit = files.find((f) => f.includes(partialName)) || files[0];
-    return hit ? hit.replace(/\.jsonl$/i, '') : null;
+    const files = fs.readdirSync(dir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .map((f) => ({ name: f, size: fs.statSync(path.join(dir, f)).size }))
+        .sort((a, b) => b.size - a.size);
+    if (files.length === 0) return null;
+    const hit = (partialName ? files.find((f) => f.name.includes(partialName)) : null) || files[0];
+    return hit ? hit.name.replace(/\.jsonl$/i, '') : null;
+}
+
+function resolveMushokuFixture() {
+    for (const avatar of MUSHOKU_CANDIDATES) {
+        if (!fs.existsSync(path.join(CHAR_DIR, avatar))) continue;
+        const chatName = findChatRelativeName(avatar, 'imported') || findChatRelativeName(avatar, '');
+        if (chatName) {
+            return {
+                avatar,
+                chatName,
+                chatPath: path.join(CHATS_DIR, avatar.replace(/\.png$/i, ''), `${chatName}.jsonl`),
+            };
+        }
+    }
+    return { avatar: MUSHOKU_CANDIDATES[0], chatName: null, chatPath: null };
 }
 
 function backupProtectedFiles(filePaths, backupRoot) {
@@ -264,10 +288,11 @@ function classifyErrors(consoleErrors, pageExceptions) {
     };
 }
 
-async function runLiveSession({ mode, mushokuChatName, miraVanDaoChatName, miraExpectedCount, backupRecords }) {
+async function runLiveSession({ mode, portOffset = 0, mushokuAvatar, mushokuChatName, miraVanDaoChatName, miraExpectedCount, backupRecords }) {
     const isBaseline = mode === 'baseline';
-    const stPort = isBaseline ? ST_PORT_BASE : ST_PORT_BASE + 1;
-    const cdpPort = isBaseline ? CDP_PORT_BASE : CDP_PORT_BASE + 1;
+    const isGear1Fallback = mode === 'gear1-fallback';
+    const stPort = ST_PORT_BASE + portOffset;
+    const cdpPort = CDP_PORT_BASE + portOffset;
     const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `st-live-cdp-${mode}-`));
     const tempChatFolder = path.join(CHATS_DIR, GENSHIN_FIXTURE.cardName);
     const tempChatName = `__st_rust_live_verify_${Date.now()}`;
@@ -384,12 +409,23 @@ async function runLiveSession({ mode, mushokuChatName, miraVanDaoChatName, miraE
             if (api && api.vaultClient) {
                 await api.vaultClient.refreshStats().catch(() => {});
             }
+            if (api && typeof api.checkServer === 'function') {
+                await api.checkServer().catch(() => {});
+            }
+            const stats = api && typeof api.getStats === 'function' ? api.getStats() : null;
             return {
                 hasStRustApi: Boolean(api),
+                apiVersion: stats ? stats.version : null,
+                mainThreadWasmLoaded: stats ? stats.mainThreadWasmLoaded : null,
                 disabledExtensions: ctx.extensionSettings?.disabledExtensions || [],
                 charCount: (ctx.characters || []).length,
                 drawerReady: Boolean(document.getElementById('st-rust-accelerator-drawer')),
+                drawerBadgeText: document.getElementById('st-rust-server-badge')?.textContent || '',
+                drawerRomText: document.getElementById('st-rust-stat-rom')?.textContent || '',
                 codecSelectVal: document.getElementById('st-rust-codec-select')?.value || null,
+                nativeRafPreserved: typeof window.requestAnimationFrame === 'function' && window.requestAnimationFrame.toString().includes('[native code]'),
+                rehydratePillCount: document.querySelectorAll('.st-rehydrate-pill').length,
+                dualGear: stats ? stats.dualGear : null,
                 vStats: api ? api.vaultClient.getStats() : null,
             };
         })()`, { timeoutMs: 70000 });
@@ -403,16 +439,46 @@ async function runLiveSession({ mode, mushokuChatName, miraVanDaoChatName, miraE
             );
         } else {
             assert.strictEqual(bootReport.hasStRustApi, true, 'Optimized must have st-rust-accelerator active');
-            assert.strictEqual(bootReport.drawerReady, true, 'Drawer v3.0 must mount in real ST UI');
-            assert.strictEqual(bootReport.codecSelectVal, 'zstd', 'Codec selector should initialize to zstd');
-            assert.strictEqual(bootReport.vStats.storageBackend, 'opfs-sync', 'Real Chrome must run opfs-sync backend');
+            assert.strictEqual(bootReport.apiVersion, '4.0.0', 'API version must be 4.0.0');
+            assert.strictEqual(bootReport.mainThreadWasmLoaded, false, 'Main thread must load 0 WASM instances');
+            assert.strictEqual(bootReport.drawerReady, true, 'Drawer v4.0.0 must mount in real ST UI');
+            assert.strictEqual(bootReport.codecSelectVal, 'lz4', 'Codec selector should initialize to lz4 in v4');
+            assert.strictEqual(bootReport.vStats.storageBackend, 'memory', 'Real Chrome v4 MUST default to Zero-ROM memory backend');
+            assert.strictEqual(bootReport.vStats.zeroRomMode, true, 'zeroRomMode must be true');
+            assert.strictEqual(bootReport.vStats.romBytesUsed, 0, 'romBytesUsed must be 0 B');
+            assert.strictEqual(bootReport.vStats.codecPreference, 'lz4', 'Default codecPreference must be lz4');
             assert.strictEqual(bootReport.vStats.hasSharedArrayBuffer, false);
-            assert(bootReport.vStats.linearMemoryBytes <= 8 * 1024 * 1024, 'WASM linear memory <= 8 MiB');
-            assert(bootReport.vStats.dedupHits >= Math.max(60, DISK_PNG_COUNT - 5), `Expected PNG subtree dedup hits >= ${Math.max(60, DISK_PNG_COUNT - 5)}, got ${bootReport.vStats.dedupHits}`);
+            assert(bootReport.vStats.totalCompressedBytes <= 32 * 1024 * 1024, `Ring Arena compressed bytes must stay <= 32 MiB, got ${bootReport.vStats.totalCompressedBytes}`);
+            if (isGear1Fallback) {
+                assert(bootReport.vStats.linearMemoryBytes <= 56 * 1024 * 1024, `Gear 1 WASM linear memory (Scrubber + <=32MiB Ring Arena) must stay <= 56 MiB, got ${bootReport.vStats.linearMemoryBytes}`);
+            } else {
+                assert(bootReport.vStats.linearMemoryBytes <= 8 * 1024 * 1024, `Gear 2 WASM linear memory <= 8 MiB, got ${bootReport.vStats.linearMemoryBytes}`);
+            }
+            assert.strictEqual(bootReport.nativeRafPreserved, true, 'window.requestAnimationFrame must stay [native code]');
+            assert.strictEqual(bootReport.rehydratePillCount, 0, '0 .st-rehydrate-pill badges allowed in v4');
+            assert.ok(bootReport.drawerRomText.includes('0.00 MB (0 B)'), `Expected Drawer ROM 0.00 MB (0 B), got "${bootReport.drawerRomText}"`);
+
+            if (isGear1Fallback) {
+                assert.strictEqual(bootReport.dualGear?.gear, 1, `Gear 1 fallback expected, got ${JSON.stringify(bootReport.dualGear)}`);
+                assert.strictEqual(bootReport.dualGear?.charactersAllFastHits, 0);
+                assert.ok(bootReport.drawerBadgeText.includes('Gear 1: Pure WASM SIMD (Zero-ROM)'), `Expected Gear 1 badge, got "${bootReport.drawerBadgeText}"`);
+            } else {
+                assert.strictEqual(bootReport.dualGear?.gear, 2, `Gear 2 expected, got ${JSON.stringify(bootReport.dualGear)}`);
+                assert.strictEqual(bootReport.dualGear?.rustReady, true);
+                assert(bootReport.dualGear?.charactersAllFastHits >= 1, `Expected charactersAllFastHits >= 1, got ${bootReport.dualGear?.charactersAllFastHits}`);
+                assert.ok(bootReport.drawerBadgeText.includes('Gear 2: Turbo Rust Native (Read-Only) + WASM SIMD'), `Expected Gear 2 badge, got "${bootReport.drawerBadgeText}"`);
+            }
         }
         assert(bootReport.charCount >= DISK_PNG_COUNT, `Expected >= ${DISK_PNG_COUNT} characters in Live ST, got ${bootReport.charCount}`);
 
         const bootMetrics = await captureCdpMetrics(cdp, profileDir);
+
+        if (isGear1Fallback) {
+            const errSummary = classifyErrors(consoleErrors, pageExceptions);
+            assert.strictEqual(errSummary.relevantConsoleErrors.length, 0, `[${mode}] Console errors: ${JSON.stringify(errSummary.relevantConsoleErrors)}`);
+            assert.strictEqual(errSummary.relevantPageExceptions.length, 0, `[${mode}] Page exceptions: ${JSON.stringify(errSummary.relevantPageExceptions)}`);
+            return { mode, bootMs, bootReport, bootMetrics, errorSummary: errSummary };
+        }
 
         // Open Teyvat3 heavy chat (45.34 MB)
         currentPhase = 'teyvat3-open';
@@ -587,14 +653,14 @@ async function runLiveSession({ mode, mushokuChatName, miraVanDaoChatName, miraE
 
                 const sel = document.getElementById('st-rust-codec-select');
                 if (sel) {
-                    sel.value = 'lz4';
+                    sel.value = 'zstd';
                     sel.dispatchEvent(new Event('change', { bubbles: true }));
                     await new Promise((r) => setTimeout(r, 250));
                 }
                 await api.vaultClient.refreshStats().catch(() => {});
                 const postCodec = api.vaultClient.getStats().codecPreference;
                 if (sel) {
-                    sel.value = 'zstd';
+                    sel.value = 'lz4';
                     sel.dispatchEvent(new Event('change', { bubbles: true }));
                     await new Promise((r) => setTimeout(r, 150));
                 }
@@ -639,7 +705,7 @@ async function runLiveSession({ mode, mushokuChatName, miraVanDaoChatName, miraE
             assert(liveFeatureReport.largeVarsCount >= 60);
             assert.strictEqual(liveFeatureReport.oldMsgHydratedOnPointer, true);
             assert.strictEqual(liveFeatureReport.hiddenTabsConnected, true);
-            assert.strictEqual(liveFeatureReport.postCodec, 'lz4');
+            assert.strictEqual(liveFeatureReport.postCodec, 'zstd');
             assert.strictEqual(liveFeatureReport.non200SaveCount, 0);
 
             await cdp.evaluate(`(async () => {
@@ -649,14 +715,14 @@ async function runLiveSession({ mode, mushokuChatName, miraVanDaoChatName, miraE
             })()`, { timeoutMs: 45000 });
         }
 
-        // Open Mushoku heavy chat (16.74 MB)
+        // Open Mushoku heavy chat
         currentPhase = 'mushoku-open';
         let mushokuReport = null;
-        if (mushokuChatName) {
+        if (mushokuChatName && mushokuAvatar) {
             mushokuReport = await cdp.evaluate(`(async () => {
                 const initCtx = window.SillyTavern.getContext();
                 const chars = initCtx.characters || [];
-                const idx = chars.findIndex((c) => c.avatar === ${JSON.stringify(MUSHOKU_AVATAR)});
+                const idx = chars.findIndex((c) => c.avatar === ${JSON.stringify(mushokuAvatar)});
                 if (idx >= 0) {
                     const t0 = performance.now();
                     for (let attempt = 0; attempt < 20; attempt++) {
@@ -734,6 +800,48 @@ async function runLiveSession({ mode, mushokuChatName, miraVanDaoChatName, miraE
             }
         }
 
+        let v4RuntimeAudit = null;
+        if (!isBaseline) {
+            v4RuntimeAudit = await cdp.evaluate(`(async () => {
+                const ctx = window.SillyTavern.getContext();
+                const api = window.__ST_RUST_ACCELERATOR;
+                const fakePayload = {
+                    globalLore: [
+                        { uid: 'g3_const', world: 'g3_audit', comment: 'g3_const', key: [], constant: true, content: 'keep', disable: false },
+                        { uid: 'g3_miss_1', world: 'g3_audit', comment: 'g3_miss_1', key: ['__g3_unmatched_key_1__'], content: 'skip', disable: false },
+                        { uid: 'g3_miss_2', world: 'g3_audit', comment: 'g3_miss_2', key: ['__g3_unmatched_key_2__'], content: 'skip', disable: false },
+                    ],
+                    characterLore: [],
+                    chatLore: [],
+                    personaLore: [],
+                };
+                const wiEvent = (ctx.eventTypes && ctx.eventTypes.WORLDINFO_ENTRIES_LOADED) || 'worldinfo_entries_loaded';
+                await ctx.eventSource.emit(wiEvent, fakePayload);
+                await api.vaultClient.refreshStats().catch(() => {});
+                const stats = api.getStats();
+                return {
+                    constDisabled: Boolean(fakePayload.globalLore[0].disable),
+                    miss1Disabled: Boolean(fakePayload.globalLore[1].disable),
+                    miss2Disabled: Boolean(fakePayload.globalLore[2].disable),
+                    nativeRafPreserved: typeof window.requestAnimationFrame === 'function' && window.requestAnimationFrame.toString().includes('[native code]'),
+                    rehydratePillCount: document.querySelectorAll('.st-rehydrate-pill').length,
+                    stats,
+                };
+            })()`, { timeoutMs: 25000 });
+
+            assert.strictEqual(v4RuntimeAudit.constDisabled, false, 'Constant WI entry must never be disabled');
+            assert.strictEqual(v4RuntimeAudit.miss1Disabled, true, 'Unmatched WI entry 1 must be pre-filtered');
+            assert.strictEqual(v4RuntimeAudit.miss2Disabled, true, 'Unmatched WI entry 2 must be pre-filtered');
+            assert.strictEqual(v4RuntimeAudit.nativeRafPreserved, true, 'window.rAF must remain [native code]');
+            assert.strictEqual(v4RuntimeAudit.rehydratePillCount, 0, '0 .st-rehydrate-pill allowed');
+            assert.strictEqual(v4RuntimeAudit.stats.vaultStats.storageBackend, 'memory');
+            assert.strictEqual(v4RuntimeAudit.stats.vaultStats.romBytesUsed, 0);
+            assert(v4RuntimeAudit.stats.vaultStats.chatEntries <= 1, `Single-Active-Chat Heap must hold <= 1 chat, got ${v4RuntimeAudit.stats.vaultStats.chatEntries}`);
+            assert(v4RuntimeAudit.stats.worldbookScannerStats.preFilterRuns >= 1, 'preFilterRuns must be >= 1');
+            assert(v4RuntimeAudit.stats.worldbookScannerStats.preFilterSkippedEntries > 0, 'preFilterSkippedEntries must be > 0');
+            assert.strictEqual(v4RuntimeAudit.stats.canvasStats.parentWindowRafPatched, false, 'CanvasThrottler must not patch parent window.rAF');
+        }
+
         const finalMetrics = await captureCdpMetrics(cdp, profileDir);
         const errorSummary = classifyErrors(consoleErrors, pageExceptions);
         if (!isBaseline) {
@@ -758,6 +866,7 @@ async function runLiveSession({ mode, mushokuChatName, miraVanDaoChatName, miraE
             teyvatMetrics,
             mushokuReport,
             miraVanDaoReport,
+            v4RuntimeAudit,
             finalMetrics,
             liveFeatureReport,
             errorSummary,
@@ -788,10 +897,10 @@ async function main() {
         console.log(`[LiveST] Cleaned ${orphaned} orphaned temp dir(s) before startup.`);
     }
 
-    const mushokuChatName = findChatRelativeName(MUSHOKU_AVATAR, 'imported') || null;
-    const mushokuChatPath = mushokuChatName
-        ? path.join(CHATS_DIR, MUSHOKU_AVATAR.replace(/\.png$/i, ''), `${mushokuChatName}.jsonl`)
-        : null;
+    const mushokuFix = resolveMushokuFixture();
+    const mushokuAvatar = mushokuFix.avatar;
+    const mushokuChatName = mushokuFix.chatName;
+    const mushokuChatPath = mushokuFix.chatPath;
     const miraVanDaoChatName = findChatRelativeName(MIRA_VANDAO_AVATAR, '2026-') || null;
     const miraVanDaoChatPath = miraVanDaoChatName
         ? path.join(CHATS_DIR, MIRA_VANDAO_AVATAR.replace(/\.png$/i, ''), `${miraVanDaoChatName}.jsonl`)
@@ -801,9 +910,13 @@ async function main() {
         : 0;
 
     const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-live-bak-'));
+    const pluginHideRoot = fs.mkdtempSync(path.resolve(process.cwd(), '.tmp-live-plugin-hide-'));
+    const hiddenPluginPath = path.join(pluginHideRoot, 'st-rust-accelerator');
+    let pluginMoved = false;
+
     const protectedPaths = [
         path.join(CHAR_DIR, TEYVAT_AVATAR),
-        path.join(CHAR_DIR, MUSHOKU_AVATAR),
+        ...(fs.existsSync(path.join(CHAR_DIR, mushokuAvatar)) ? [path.join(CHAR_DIR, mushokuAvatar)] : []),
         ...(fs.existsSync(path.join(CHAR_DIR, MIRA_VANDAO_AVATAR)) ? [path.join(CHAR_DIR, MIRA_VANDAO_AVATAR)] : []),
         ST_SETTINGS_PATH,
         TEYVAT_CHAT_PATH,
@@ -811,20 +924,33 @@ async function main() {
         ...(miraVanDaoChatPath ? [miraVanDaoChatPath] : []),
     ];
     const backupRecords = backupProtectedFiles(protectedPaths, backupDir);
-    console.log(`[LiveST] Active Genshin card: ${TEYVAT_AVATAR} (${(GENSHIN_FIXTURE.cardBytes / 1048576).toFixed(2)} MiB) | MVH fixture: ${HEAVY_MVH_FIXTURE.found ? path.basename(HEAVY_MVH_FIXTURE.chatPath) : 'synthetic'} | Mira msgs: ${miraExpectedCount}`);
+    console.log(`[LiveST] Active Genshin card: ${TEYVAT_AVATAR} (${(GENSHIN_FIXTURE.cardBytes / 1048576).toFixed(2)} MiB) | Mushoku: ${mushokuAvatar} | MVH fixture: ${HEAVY_MVH_FIXTURE.found ? path.basename(HEAVY_MVH_FIXTURE.chatPath) : 'synthetic'} | Mira msgs: ${miraExpectedCount}`);
     console.log(`[LiveST] Backed up ${backupRecords.length} real files to ${backupDir} (SHA-256 protected).`);
 
     try {
         console.log('\n=== PASS 1: BASELINE (st-rust-accelerator DISABLED) ===');
-        const baseline = await runLiveSession({ mode: 'baseline', mushokuChatName, miraVanDaoChatName, miraExpectedCount, backupRecords });
+        const baseline = await runLiveSession({ mode: 'baseline', portOffset: 0, mushokuAvatar, mushokuChatName, miraVanDaoChatName, miraExpectedCount, backupRecords });
 
-        console.log('\n=== PASS 2: OPTIMIZED (st-rust-accelerator v3.0.0 ENABLED) ===');
-        const optimized = await runLiveSession({ mode: 'optimized', mushokuChatName, miraVanDaoChatName, miraExpectedCount, backupRecords });
+        console.log('\n=== PASS 2: GEAR 2 (st-rust-accelerator v4.0.0 Read-Only Native + WASM SIMD, 0 B ROM) ===');
+        const optimized = await runLiveSession({ mode: 'gear2', portOffset: 1, mushokuAvatar, mushokuChatName, miraVanDaoChatName, miraExpectedCount, backupRecords });
 
-        console.log('\n=== A/B COMPARISON REPORT (Real SillyTavern + Chrome CDP) ===');
-        console.log('Boot time        :', fmtDelta(baseline.bootMs, optimized.bootMs, ' ms'));
+        assert(optimized.bootMs < baseline.bootMs, `Gear 2 Boot must be faster than Baseline (${baseline.bootMs} ms -> ${optimized.bootMs} ms)`);
+        assert(optimized.finalMetrics.rendererPrivateMB < baseline.finalMetrics.rendererPrivateMB, `Final PrivateMB must decrease (${baseline.finalMetrics.rendererPrivateMB} -> ${optimized.finalMetrics.rendererPrivateMB})`);
+        assert(optimized.finalMetrics.jsHeapUsedMB < baseline.finalMetrics.jsHeapUsedMB, `Final JSHeapUsed must decrease (${baseline.finalMetrics.jsHeapUsedMB} -> ${optimized.finalMetrics.jsHeapUsedMB})`);
+
+        console.log('\n=== PASS 3: GEAR 1 FALLBACK (Server Plugin Absent -> 1-Click Pure WASM SIMD, 0 B ROM) ===');
+        if (fs.existsSync(ST_PLUGIN_DEST)) {
+            fs.renameSync(ST_PLUGIN_DEST, hiddenPluginPath);
+            pluginMoved = true;
+        }
+        const gear1 = await runLiveSession({ mode: 'gear1-fallback', portOffset: 2, mushokuAvatar, mushokuChatName, miraVanDaoChatName, miraExpectedCount, backupRecords });
+
+        console.log('\n=== A/B COMPARISON REPORT (Real SillyTavern + Chrome CDP v4.0.0 Gate G3) ===');
+        console.log('Boot time (Gear2):', fmtDelta(baseline.bootMs, optimized.bootMs, ' ms'));
+        console.log('Boot time (Gear1):', fmtDelta(baseline.bootMs, gear1.bootMs, ' ms'));
         console.log('Boot PrivateMB   :', fmtDelta(baseline.bootMetrics.rendererPrivateMB, optimized.bootMetrics.rendererPrivateMB, ' MB'));
         console.log('Boot JSHeapUsed  :', fmtDelta(baseline.bootMetrics.jsHeapUsedMB, optimized.bootMetrics.jsHeapUsedMB, ' MB'));
+        console.log('Boot JSHeap G1   :', fmtDelta(baseline.bootMetrics.jsHeapUsedMB, gear1.bootMetrics.jsHeapUsedMB, ' MB'));
         console.log('Genshin Open     :', fmtDelta(baseline.teyvatReport.elapsedMs, optimized.teyvatReport.elapsedMs, ' ms'));
         console.log('Genshin PrivateMB:', fmtDelta(baseline.teyvatMetrics.rendererPrivateMB, optimized.teyvatMetrics.rendererPrivateMB, ' MB'));
         console.log('Genshin JSHeap   :', fmtDelta(baseline.teyvatMetrics.jsHeapUsedMB, optimized.teyvatMetrics.jsHeapUsedMB, ' MB'));
@@ -833,6 +959,20 @@ async function main() {
         console.log('Final Documents  :', fmtDelta(baseline.finalMetrics.documents, optimized.finalMetrics.documents));
         console.log('Final Frames     :', fmtDelta(baseline.finalMetrics.frames, optimized.finalMetrics.frames));
         console.log('Final DOM Nodes  :', fmtDelta(baseline.finalMetrics.nodes, optimized.finalMetrics.nodes));
+        console.log('ROM Used (G2/G1) :', `${optimized.bootReport.vStats.romBytesUsed} B / ${gear1.bootReport.vStats.romBytesUsed} B`);
+        console.log('WASM Linear(G2/1):', `${(optimized.bootReport.vStats.linearMemoryBytes / 1048576).toFixed(2)} MiB / ${(gear1.bootReport.vStats.linearMemoryBytes / 1048576).toFixed(2)} MiB`);
+        console.log('V4 Gate G3 Audit :', JSON.stringify({
+            gear2FastHits: optimized.bootReport.dualGear.charactersAllFastHits,
+            gear2ScanMs: optimized.bootReport.dualGear.lastFastScanMs,
+            gear1Gear: gear1.bootReport.dualGear.gear,
+            preFilterRuns: optimized.v4RuntimeAudit.stats.worldbookScannerStats.preFilterRuns,
+            preFilterSkipped: optimized.v4RuntimeAudit.stats.worldbookScannerStats.preFilterSkippedEntries,
+            chatEntries: optimized.v4RuntimeAudit.stats.vaultStats.chatEntries,
+            singleChatEvictions: optimized.v4RuntimeAudit.stats.rehydrationStats.singleChatEvictions,
+            skippedTextStreamMutations: optimized.v4RuntimeAudit.stats.unifiedObserverStats?.skippedTextStreamMutations,
+            parentWindowRafPatched: optimized.v4RuntimeAudit.stats.canvasStats?.parentWindowRafPatched,
+            rehydratePills: optimized.v4RuntimeAudit.rehydratePillCount,
+        }));
         if (optimized.miraVanDaoReport && optimized.miraVanDaoReport.opened) {
             console.log('Mira Van Dao DOM :', JSON.stringify({
                 expectedMsgs: miraExpectedCount,
@@ -846,7 +986,7 @@ async function main() {
             }));
         }
 
-        console.log('\n=== THIRD-PARTY NOISE & ERROR COMPARISON (Baseline vs Optimized) ===');
+        console.log('\n=== THIRD-PARTY NOISE & ERROR COMPARISON (Baseline vs Gear 2 vs Gear 1) ===');
         console.log('Baseline Errors  :', JSON.stringify({
             consoleNoise: baseline.errorSummary.filteredConsoleNoiseCount,
             pageNoise: baseline.errorSummary.filteredPageNoiseCount,
@@ -854,19 +994,34 @@ async function main() {
             relevantPageExceptions: baseline.errorSummary.relevantPageExceptions,
             noiseEntries: baseline.errorSummary.noiseEntries,
         }, null, 2));
-        console.log('Optimized Errors :', JSON.stringify({
+        console.log('Gear 2 Errors    :', JSON.stringify({
             consoleNoise: optimized.errorSummary.filteredConsoleNoiseCount,
             pageNoise: optimized.errorSummary.filteredPageNoiseCount,
             relevantConsoleErrors: optimized.errorSummary.relevantConsoleErrors,
             relevantPageExceptions: optimized.errorSummary.relevantPageExceptions,
             noiseEntries: optimized.errorSummary.noiseEntries,
         }, null, 2));
+        console.log('Gear 1 Errors    :', JSON.stringify({
+            consoleNoise: gear1.errorSummary.filteredConsoleNoiseCount,
+            pageNoise: gear1.errorSummary.filteredPageNoiseCount,
+            relevantConsoleErrors: gear1.errorSummary.relevantConsoleErrors,
+            relevantPageExceptions: gear1.errorSummary.relevantPageExceptions,
+        }, null, 2));
 
-        console.log('\n[PASS] Live SillyTavern A/B + Real Chrome CDP E2E PASSED 100%!');
+        console.log('\n[PASS] Live SillyTavern A/B + Real Chrome CDP v4.0.0 Gate G3 PASSED 100%!');
     } finally {
+        if (pluginMoved && fs.existsSync(hiddenPluginPath)) {
+            if (fs.existsSync(ST_PLUGIN_DEST)) {
+                fs.rmSync(ST_PLUGIN_DEST, { recursive: true, force: true });
+            }
+            fs.renameSync(hiddenPluginPath, ST_PLUGIN_DEST);
+        }
         const restored = restoreProtectedFiles(backupRecords);
         console.log(`[LiveST] Restored & verified SHA-256 for ${restored.length} modified user file(s):`, restored);
         await removeDirWithRetry(backupDir, 8, 350);
+        await removeDirWithRetry(pluginHideRoot, 8, 350);
+        const stCoreDirty = execFileSync('git', ['-C', ST_ROOT, 'status', '--short'], { encoding: 'utf8' }).trim();
+        assert.strictEqual(stCoreDirty, '', `D:\\ST\\SillyTavern core must stay clean! Found: ${stCoreDirty}`);
     }
 }
 
