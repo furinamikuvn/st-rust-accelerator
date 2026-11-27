@@ -1,7 +1,7 @@
 {
   "name": "st-rust-accelerator",
-  "version": "2.0.2",
-  "description": "High-performance Rust Native Addon (WAL Chat I/O 2300x & Zero-Copy PNG Stripper)",
+  "version": "4.0.0",
+  "description": "Read-Only Rust Native Addon v4 (rayon + mmap shallow character scanner & chat-tail-fast)",
   "main": "index.js",
   "type": "module"
 }

@@ -96,6 +96,215 @@ let initExtensionPromise = null;
 const hookedEventSources = new WeakSet();
 let pointerPrehydrateInstalled = false;
 
+const GEAR_STATUS_URL = '/api/plugins/st-rust-accelerator/status';
+const GEAR_CHARACTERS_ALL_FAST_URL = '/api/plugins/st-rust-accelerator/characters-all-fast';
+const GEAR_CHAT_TAIL_FAST_URL = '/api/plugins/st-rust-accelerator/chat-tail-fast';
+const GEAR_PROBE_TIMEOUT_MS = 800;
+
+let gearProbePromise = null;
+const dualGearState = {
+    gear: 1,
+    probed: false,
+    rustReady: false,
+    protocolVersion: 0,
+    version: '',
+    readOnlyFastEndpoints: false,
+    capabilities: {
+        charactersAllFast: false,
+        chatTailFast: false,
+    },
+    uptime: 0,
+    probeMs: 0,
+    fallbackReason: 'not-probed',
+    charactersAllFastHits: 0,
+    charactersAllFastFallbacks: 0,
+    lastFastScanMs: 0,
+};
+
+function getDualGearState() {
+    return {
+        ...dualGearState,
+        capabilities: { ...dualGearState.capabilities },
+    };
+}
+
+function buildForwardedJsonHeaders(init, resource = null) {
+    const headers = {};
+    const applySource = (src) => {
+        if (!src) return;
+        if (typeof Headers !== 'undefined' && src instanceof Headers) {
+            src.forEach((v, k) => {
+                if (typeof v === 'string' && v.length > 0) headers[k] = v;
+            });
+            return;
+        }
+        if (Array.isArray(src)) {
+            for (const pair of src) {
+                if (Array.isArray(pair) && pair.length >= 2 && typeof pair[1] === 'string') {
+                    headers[String(pair[0])] = pair[1];
+                }
+            }
+            return;
+        }
+        if (typeof src === 'object') {
+            for (const k of Object.keys(src)) {
+                if (typeof src[k] === 'string' && src[k].length > 0) {
+                    headers[k] = src[k];
+                }
+            }
+        }
+    };
+
+    if (resource && typeof resource === 'object' && resource.headers) {
+        applySource(resource.headers);
+    }
+    if (init && init.headers) {
+        applySource(init.headers);
+    }
+
+    const hasCsrf = Object.keys(headers).some(k => k.toLowerCase() === 'x-csrf-token' && headers[k]);
+    if (!hasCsrf) {
+        const ctx = getActiveStContext();
+        const extraSources = [];
+        if (ctx && typeof ctx.getRequestHeaders === 'function') {
+            try { extraSources.push(ctx.getRequestHeaders()); } catch (_) {}
+        }
+        if (typeof window !== 'undefined' && typeof window.getRequestHeaders === 'function') {
+            try { extraSources.push(window.getRequestHeaders()); } catch (_) {}
+        }
+        for (const extra of extraSources) {
+            if (!extra || typeof extra !== 'object') continue;
+            for (const k of Object.keys(extra)) {
+                const lower = k.toLowerCase();
+                const already = Object.keys(headers).some(hk => hk.toLowerCase() === lower);
+                if (!already && typeof extra[k] === 'string' && extra[k].length > 0) {
+                    headers[k] = extra[k];
+                }
+            }
+        }
+    }
+
+    const hasContentType = Object.keys(headers).some(k => k.toLowerCase() === 'content-type');
+    if (!hasContentType) {
+        headers['Content-Type'] = 'application/json';
+    }
+    return headers;
+}
+
+async function probeDualGearStatus({ force = false, timeoutMs = GEAR_PROBE_TIMEOUT_MS } = {}) {
+    if (!force && dualGearState.probed) {
+        return getDualGearState();
+    }
+    if (!force && gearProbePromise) {
+        return gearProbePromise;
+    }
+
+    const probeFetch = originalFetch || (typeof window !== 'undefined' && typeof window.fetch === 'function' ? window.fetch.bind(window) : null);
+    if (typeof probeFetch !== 'function') {
+        dualGearState.gear = 1;
+        dualGearState.probed = true;
+        dualGearState.rustReady = false;
+        dualGearState.readOnlyFastEndpoints = false;
+        dualGearState.capabilities = { charactersAllFast: false, chatTailFast: false };
+        dualGearState.fallbackReason = 'no-fetch';
+        return getDualGearState();
+    }
+
+    const run = (async () => {
+        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const effectiveTimeout = Math.max(50, Number(timeoutMs) || GEAR_PROBE_TIMEOUT_MS);
+        let timedOut = false;
+        const timer = controller
+            ? setTimeout(() => {
+                timedOut = true;
+                try { controller.abort(); } catch (_) {}
+            }, effectiveTimeout)
+            : null;
+
+        try {
+            const fetchPromise = probeFetch(GEAR_STATUS_URL, {
+                method: 'GET',
+                cache: 'no-store',
+                credentials: 'same-origin',
+                ...(controller ? { signal: controller.signal } : {}),
+            });
+            const res = await Promise.race([
+                fetchPromise,
+                new Promise((_, reject) => setTimeout(() => {
+                    timedOut = true;
+                    reject(new Error('Dual-Gear status probe timeout'));
+                }, effectiveTimeout)),
+            ]);
+
+            const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+            dualGearState.probeMs = Number(elapsed.toFixed(2));
+            dualGearState.probed = true;
+
+            if (!res || !isResponseOk(res)) {
+                dualGearState.gear = 1;
+                dualGearState.rustReady = false;
+                dualGearState.readOnlyFastEndpoints = false;
+                dualGearState.capabilities = { charactersAllFast: false, chatTailFast: false };
+                dualGearState.fallbackReason = res ? `http-${res.status}` : 'no-response';
+                return getDualGearState();
+            }
+
+            const data = await res.json();
+            const charsFast = Boolean(data && data.capabilities && data.capabilities.charactersAllFast === true);
+            const chatTailFast = Boolean(data && data.capabilities && data.capabilities.chatTailFast === true);
+            const validGear2 = Boolean(
+                data &&
+                data.rust_ready === true &&
+                Number(data.protocolVersion) === 2 &&
+                data.readOnlyFastEndpoints === true &&
+                charsFast
+            );
+
+            if (validGear2) {
+                dualGearState.gear = 2;
+                dualGearState.rustReady = true;
+                dualGearState.protocolVersion = Number(data.protocolVersion);
+                dualGearState.version = String(data.version || '4.0.0');
+                dualGearState.readOnlyFastEndpoints = true;
+                dualGearState.capabilities = {
+                    charactersAllFast: charsFast,
+                    chatTailFast,
+                };
+                dualGearState.uptime = Number(data.uptime || 0);
+                dualGearState.fallbackReason = '';
+            } else {
+                dualGearState.gear = 1;
+                dualGearState.rustReady = false;
+                dualGearState.protocolVersion = Number(data?.protocolVersion || 0);
+                dualGearState.version = String(data?.version || '');
+                dualGearState.readOnlyFastEndpoints = false;
+                dualGearState.capabilities = { charactersAllFast: false, chatTailFast: false };
+                dualGearState.fallbackReason = 'invalid-payload';
+            }
+            return getDualGearState();
+        } catch (_) {
+            const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+            dualGearState.probeMs = Number(elapsed.toFixed(2));
+            dualGearState.probed = true;
+            dualGearState.gear = 1;
+            dualGearState.rustReady = false;
+            dualGearState.readOnlyFastEndpoints = false;
+            dualGearState.capabilities = { charactersAllFast: false, chatTailFast: false };
+            dualGearState.fallbackReason = timedOut ? 'timeout' : 'network-error';
+            return getDualGearState();
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+            if (gearProbePromise === run) {
+                gearProbePromise = null;
+            }
+        }
+    })();
+
+    gearProbePromise = run;
+    return run;
+}
+
 let scrollerInstance = null;
 let lazyMounterInstance = null;
 let assetHoisterInstance = null;
@@ -479,11 +688,50 @@ function getActiveChatArray() {
 }
 
 async function handleCharacterReadResponse(fetchCtx, args, init) {
+    const resource = args && args[0];
+    const url = resolveFetchUrl(resource);
+    const isSingleChar = url.includes('/api/characters/get');
+
+    if (!isSingleChar) {
+        await probeDualGearStatus();
+        if (dualGearState.gear === 2 && dualGearState.capabilities.charactersAllFast) {
+            const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            try {
+                const fastRes = await originalFetch.call(fetchCtx, GEAR_CHARACTERS_ALL_FAST_URL, {
+                    method: 'POST',
+                    headers: buildForwardedJsonHeaders(init, resource),
+                    body: (init && init.body) !== undefined ? init.body : '{}',
+                    credentials: (init && init.credentials) || 'same-origin',
+                });
+                if (isResponseOk(fastRes)) {
+                    const hdrScanMs = fastRes.headers && typeof fastRes.headers.get === 'function'
+                        ? Number(fastRes.headers.get('x-st-rust-scan-ms'))
+                        : NaN;
+                    const wallMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+                    dualGearState.charactersAllFastHits++;
+                    dualGearState.lastFastScanMs = Number.isFinite(hdrScanMs) && hdrScanMs > 0
+                        ? hdrScanMs
+                        : Number(wallMs.toFixed(2));
+                    updateTelemetryUI();
+                    return fastRes;
+                }
+                dualGearState.charactersAllFastFallbacks++;
+                dualGearState.gear = 1;
+                dualGearState.rustReady = false;
+                dualGearState.fallbackReason = `characters-all-fast-http-${fastRes ? fastRes.status : 'none'}`;
+            } catch (_) {
+                dualGearState.charactersAllFastFallbacks++;
+                dualGearState.gear = 1;
+                dualGearState.rustReady = false;
+                dualGearState.fallbackReason = 'characters-all-fast-error';
+            }
+            updateTelemetryUI();
+        }
+    }
+
     const response = await originalFetch.apply(fetchCtx, args);
     if (!isResponseOk(response)) return response;
 
-    const url = resolveFetchUrl(args && args[0]);
-    const isSingleChar = url.includes('/api/characters/get');
     const reqBody = tryParseJsonBody(init && init.body);
     const reqAvatar = reqBody ? (reqBody.avatar_url || reqBody.avatar || '') : '';
 
@@ -846,6 +1094,7 @@ function initNetworkInterceptor() {
     wrappedFetchFn = wrappedFetch;
     window.fetch = wrappedFetch;
 
+    probeDualGearStatus().catch(() => {});
     tokenCacheGuard.setEnabled(isInterceptorEnabled);
     tokenCacheGuard.installJQueryHook();
 
@@ -1173,36 +1422,32 @@ function updateTelemetryUI() {
  * Reports pure client-side engine readiness and optionally probes optional N-API server plugin.
  */
 async function checkServerStatus() {
-    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
-    const badge = document.getElementById('st-rust-server-badge');
-    const desc = document.getElementById('st-rust-server-desc');
-    if (!badge || !desc) return;
-
-    badge.style.background = '#15803d';
-    badge.textContent = '🟢 100% Client-Side Browser Engine Active';
-
     const vStats = vaultClient.getStats();
-    const backendLabel = vStats.storageBackend || (vaultClient.isSupported() ? 'worker-pending' : 'memory');
-    const probeFetch = originalFetch || (typeof window !== 'undefined' ? window.fetch : null);
+    const backendLabel = vStats.storageBackend || 'memory';
+    const badge = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+        ? document.getElementById('st-rust-server-badge')
+        : null;
+    const desc = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+        ? document.getElementById('st-rust-server-desc')
+        : null;
 
-    if (typeof probeFetch === 'function') {
-        try {
-            let res = await probeFetch('/api/plugins/st-rust-accelerator/status').catch(() => null);
-            if (!res || !res.ok) {
-                res = await probeFetch('/api/plugins/st-rust-accelerator/api/plugins/st-rust-accelerator/status').catch(() => null);
-            }
-            if (res && res.ok) {
-                const data = await res.json();
-                if (data.rust_ready) {
-                    badge.textContent = `🟢 Client v3.0 + Server WAL v${data.version}`;
-                    desc.textContent = `Trình duyệt: WASM + Worker Vault (${backendLabel}). Tùy chọn N-API Server Addon đang Online (uptime ${Math.round(data.uptime)}s).`;
-                    return;
-                }
-            }
-        } catch (_) {}
+    if (badge) {
+        badge.style.background = '#15803d';
+        badge.textContent = '🟢 Gear 1: 100% Client-Side Browser Engine Active (0 B ROM)';
     }
 
-    desc.textContent = `Đang chạy chuẩn v3 hoàn toàn phía trình duyệt (Vault: ${backendLabel}, không cần N-API server plugin).`;
+    const state = await probeDualGearStatus({ force: true });
+    if (!badge || !desc) return state;
+
+    badge.style.background = '#15803d';
+    if (state.gear === 2 && state.rustReady) {
+        badge.textContent = `🟢 Gear 2: Turbo Rust Native v${state.version || '4.0.0'} (Read-Only) + WASM SIMD`;
+        desc.textContent = `Dual-Gear Active: Read-Only rayon+mmap (${state.probeMs} ms probe, fast hits: ${state.charactersAllFastHits}) + Worker ${backendLabel} LZ4 Arena (0 B ROM).`;
+    } else {
+        badge.textContent = '🟢 Gear 1: 100% Client-Side Browser Engine Active (0 B ROM)';
+        desc.textContent = `Chạy độc lập 100% trên trình duyệt (Worker ${backendLabel} LZ4 Arena, 0 B ROM, fallback: ${state.fallbackReason || 'server-offline'}).`;
+    }
+    return state;
 }
 
 function hasColdMessageRefs(msg) {
@@ -1788,9 +2033,12 @@ async function initExtension() {
                     return next;
                 },
                 checkServer: checkServerStatus,
+                probeDualGearStatus,
+                getDualGearState,
                 getStats: () => ({
                     wasmReady: vaultClient.isReady(),
                     mainThreadWasmLoaded: false,
+                    dualGear: getDualGearState(),
                     isScrollerEnabled,
                     isInterceptorEnabled,
                     isLazyMounterEnabled,
@@ -1868,6 +2116,11 @@ export {
     CanvasThrottler,
     warmActiveChatColdReads,
     installExtensionReadHooks,
+    probeDualGearStatus,
+    getDualGearState,
+    GEAR_STATUS_URL,
+    GEAR_CHARACTERS_ALL_FAST_URL,
+    GEAR_CHAT_TAIL_FAST_URL,
     getOriginalFetch,
     getStrippedStats
 };

@@ -1,176 +1,62 @@
+use memchr::memchr_iter;
+use memmap2::Mmap;
+#[cfg(not(test))]
 use napi::bindgen_prelude::*;
+#[cfg(not(test))]
 use napi_derive::napi;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::time::Instant;
 
-/// Append một dòng tin nhắn delta mới vào cuối file .jsonl (O_APPEND).
-/// Tối ưu hóa cực hạn: Mở append-only, ghi trực tiếp vào OS page cache.
-/// Thời gian thực thi trung bình: < 0.15 ms trên NVMe/SSD (nhanh hơn ST gốc 700+ lần).
-#[napi]
-pub fn append_message_delta(file_path: String, message_json: String) -> Result<i64> {
-    let path = Path::new(&file_path);
+const DEFAULT_KEEP_LAST_MESSAGES: usize = 15;
+const DEFAULT_MAX_LINE0_FIELD_BYTES: usize = 4 * 1024 * 1024;
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| Error::from_reason(format!("Không thể mở file chat [{}]: {}", file_path, e)))?;
-
-    let payload = message_json.as_bytes();
-    file.write_all(payload)
-        .map_err(|e| Error::from_reason(format!("Lỗi ghi message delta: {}", e)))?;
-    file.write_all(b"\n")
-        .map_err(|e| Error::from_reason(format!("Lỗi ghi trailing newline: {}", e)))?;
-
-    Ok(payload.len() as i64 + 1)
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[cfg_attr(not(test), napi(object))]
+pub struct ChatTailFastResult {
+    pub json_payload: String,
+    pub total_lines: u32,
+    pub tail_start_index: u32,
+    pub cold_message_count: u32,
+    pub stripped_line0_keys: Vec<String>,
+    pub duration_ms: f64,
 }
 
-/// Cập nhật dòng tin nhắn cuối cùng (ví dụ khi đổi Swipe hoặc chỉnh sửa tin nhắn gần nhất).
-/// Quét ngược từ cuối file để tìm ranh giới dòng cuối, truncate và ghi đè dòng mới.
-/// Thời gian thực thi: < 0.2 ms vì chỉ quét ngược vài KB ở cuối file 34MB.
-#[napi]
-pub fn update_last_message_delta(file_path: String, message_json: String) -> Result<i64> {
-    let path = Path::new(&file_path);
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| Error::from_reason(format!("Không thể mở file chat [{}]: {}", file_path, e)))?;
-
-    let file_len = file
-        .metadata()
-        .map_err(|e| Error::from_reason(format!("Lỗi đọc metadata: {}", e)))?
-        .len();
-
-    if file_len == 0 {
-        return Err(Error::from_reason("File chat rỗng, không có tin nhắn để cập nhật".to_string()));
+fn trim_ascii_whitespace_and_bom(mut slice: &[u8]) -> &[u8] {
+    if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        slice = &slice[3..];
     }
-
-    // Quét ngược tìm '\n' phân tách dòng cuối
-    // Đọc theo chunk 4KB từ cuối file ngược dần lên
-    const CHUNK_SIZE: usize = 4096;
-    let mut buffer = [0u8; CHUNK_SIZE];
-    let mut cur_end = file_len;
-    let mut truncate_offset: Option<u64> = None;
-    let mut seen_trailing_newline = false;
-
-    while cur_end > 0 && truncate_offset.is_none() {
-        let read_len = if cur_end >= CHUNK_SIZE as u64 {
-            CHUNK_SIZE
+    while let Some((&first, rest)) = slice.split_first() {
+        if first.is_ascii_whitespace() {
+            slice = rest;
         } else {
-            cur_end as usize
-        };
-        let start_pos = cur_end - read_len as u64;
-        file.seek(SeekFrom::Start(start_pos))
-            .map_err(|e| Error::from_reason(format!("Lỗi seek chunk: {}", e)))?;
-        file.read_exact(&mut buffer[..read_len])
-            .map_err(|e| Error::from_reason(format!("Lỗi read chunk: {}", e)))?;
-
-        // Duyệt ngược trong buffer
-        for i in (0..read_len).rev() {
-            let byte = buffer[i];
-            let pos = start_pos + i as u64;
-
-            if byte == b'\n' {
-                if pos == file_len - 1 {
-                    seen_trailing_newline = true;
-                    continue;
-                }
-                // Tìm thấy newline phân tách dòng cuối với dòng áp chót
-                truncate_offset = Some(pos + 1);
-                break;
-            }
+            break;
         }
-        cur_end = start_pos;
     }
-
-    let offset = match truncate_offset {
-        Some(off) => off,
-        None => {
-            if seen_trailing_newline && cur_end == 0 {
-                0
-            } else {
-                0
-            }
+    while let Some((&last, rest)) = slice.split_last() {
+        if last.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
         }
-    };
-
-    // Truncate file về offset này
-    file.set_len(offset)
-        .map_err(|e| Error::from_reason(format!("Lỗi truncate file: {}", e)))?;
-
-    // Seek về offset và ghi message mới
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| Error::from_reason(format!("Lỗi seek offset ghi mới: {}", e)))?;
-
-    let payload = message_json.as_bytes();
-    file.write_all(payload)
-        .map_err(|e| Error::from_reason(format!("Lỗi ghi message mới: {}", e)))?;
-    file.write_all(b"\n")
-        .map_err(|e| Error::from_reason(format!("Lỗi ghi trailing newline: {}", e)))?;
-
-    Ok(payload.len() as i64 + 1)
+    }
+    slice
 }
 
-/// Tách Snapshot Line 0: Lưu hoặc đồng bộ Line 0 (chat_metadata) sang file `<chat>.meta.json`.
-/// Trả về chuỗi JSON của Line 0 để sử dụng trực tiếp.
-#[napi]
-pub fn extract_line0_snapshot(file_path: String) -> Result<String> {
-    let path = Path::new(&file_path);
+/// Đọc toàn bộ các dòng của file chat `.jsonl` ở chế độ Read-Only.
+pub fn read_chat_lines_impl(file_path: &str) -> std::result::Result<Vec<String>, String> {
+    let path = Path::new(file_path);
     let file = File::open(path)
-        .map_err(|e| Error::from_reason(format!("Không thể mở file chat [{}]: {}", file_path, e)))?;
+        .map_err(|e| format!("Không thể mở file chat [{}]: {}", file_path, e))?;
 
-    let mut reader = BufReader::with_capacity(512 * 1024, file); // 512KB buffer cho I/O nhanh
-    let mut line0 = String::new();
-
-    let bytes_read = reader
-        .read_line(&mut line0)
-        .map_err(|e| Error::from_reason(format!("Lỗi đọc Line 0: {}", e)))?;
-
-    if bytes_read == 0 {
-        return Err(Error::from_reason("File chat rỗng".to_string()));
-    }
-
-    let trimmed = line0.trim_end_matches(&['\r', '\n'][..]);
-
-    let meta_path_buf = get_meta_snapshot_path(&file_path);
-    let meta_path = Path::new(&meta_path_buf);
-
-    let need_write = match meta_path.metadata() {
-        Ok(meta) => meta.len() != trimmed.len() as u64,
-        Err(_) => true,
-    };
-
-    if need_write {
-        let mut meta_file = File::create(meta_path)
-            .map_err(|e| Error::from_reason(format!("Không thể tạo snapshot meta [{}]: {}", meta_path.display(), e)))?;
-        meta_file
-            .write_all(trimmed.as_bytes())
-            .map_err(|e| Error::from_reason(format!("Lỗi ghi snapshot meta: {}", e)))?;
-        meta_file
-            .flush()
-            .map_err(|e| Error::from_reason(format!("Lỗi flush snapshot meta: {}", e)))?;
-    }
-
-    Ok(trimmed.to_string())
-}
-
-/// Đọc toàn bộ các dòng của file chat .jsonl chuẩn SillyTavern (RFC JSONL Reconstructor).
-/// Trả về danh sách từng dòng JSON (Line 0 là metadata, Line 1..N là message).
-/// Bảo đảm 100% byte-for-byte dữ liệu gốc không bị sai lệch.
-#[napi]
-pub fn read_chat_lines(file_path: String) -> Result<Vec<String>> {
-    let path = Path::new(&file_path);
-    let file = File::open(path)
-        .map_err(|e| Error::from_reason(format!("Không thể mở file chat [{}]: {}", file_path, e)))?;
-
-    let reader = BufReader::with_capacity(1024 * 1024, file); // 1MB buffer
+    let reader = BufReader::with_capacity(1024 * 1024, file);
     let mut lines = Vec::new();
 
     for line_result in reader.lines() {
-        let line = line_result
-            .map_err(|e| Error::from_reason(format!("Lỗi đọc dòng JSONL: {}", e)))?;
+        let line = line_result.map_err(|e| format!("Lỗi đọc dòng JSONL: {}", e))?;
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             lines.push(trimmed.to_string());
@@ -180,48 +66,235 @@ pub fn read_chat_lines(file_path: String) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// Ghi toàn bộ chat (Atomic Safe Write qua temp file) khi có thao tác tái cấu trúc lớn.
+#[cfg(not(test))]
 #[napi]
-pub fn save_full_chat_atomic(file_path: String, lines: Vec<String>) -> Result<i64> {
-    let path = Path::new(&file_path);
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let temp_name = format!(
-        "{}.tmp.{}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    );
-    let temp_path = dir.join(temp_name);
-
-    let mut temp_file = File::create(&temp_path)
-        .map_err(|e| Error::from_reason(format!("Không thể tạo file tạm [{}]: {}", temp_path.display(), e)))?;
-
-    let mut total_bytes: i64 = 0;
-    for line in &lines {
-        let bytes = line.as_bytes();
-        temp_file
-            .write_all(bytes)
-            .map_err(|e| Error::from_reason(format!("Lỗi ghi dòng vào file tạm: {}", e)))?;
-        temp_file
-            .write_all(b"\n")
-            .map_err(|e| Error::from_reason(format!("Lỗi ghi newline vào file tạm: {}", e)))?;
-        total_bytes += bytes.len() as i64 + 1;
-    }
-
-    temp_file
-        .flush()
-        .map_err(|e| Error::from_reason(format!("Lỗi flush file tạm: {}", e)))?;
-    drop(temp_file);
-
-    std::fs::rename(&temp_path, path)
-        .map_err(|e| Error::from_reason(format!("Lỗi atomic rename sang [{}]: {}", file_path, e)))?;
-
-    Ok(total_bytes)
+pub fn read_chat_lines(file_path: String) -> Result<Vec<String>> {
+    read_chat_lines_impl(&file_path).map_err(Error::from_reason)
 }
 
-fn get_meta_snapshot_path(file_path: &str) -> String {
-    if file_path.ends_with(".jsonl") {
-        format!("{}.meta.json", &file_path[..file_path.len() - 6])
-    } else {
-        format!("{}.meta.json", file_path)
+/// Đọc nhanh Line 0 (lọc siêu blob > max_line0_field_bytes) + K tin nhắn cuối của `.jsonl` bằng `mmap` (100% Read-Only).
+pub fn read_chat_tail_fast_impl(
+    file_path: &str,
+    keep_last_messages: Option<u32>,
+    max_line0_field_bytes: Option<u32>,
+) -> std::result::Result<ChatTailFastResult, String> {
+    let start_time = Instant::now();
+    let keep_k = keep_last_messages
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_KEEP_LAST_MESSAGES)
+        .max(1);
+    let max_field_bytes = max_line0_field_bytes
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_MAX_LINE0_FIELD_BYTES)
+        .max(1024);
+
+    let path = Path::new(file_path);
+    let file = File::open(path)
+        .map_err(|e| format!("Cannot open chat file [{}]: {}", file_path, e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Cannot read chat metadata [{}]: {}", file_path, e))?
+        .len();
+
+    if file_len == 0 {
+        let payload = json!({
+            "mode": "chat-tail-fast",
+            "totalLines": 0,
+            "line0": Value::Null,
+            "tailStartIndex": 0,
+            "messages": [],
+            "coldRefs": {
+                "line0StrippedKeys": [],
+                "coldMessageCount": 0
+            }
+        });
+        return Ok(ChatTailFastResult {
+            json_payload: serde_json::to_string(&payload)
+                .map_err(|e| format!("Serialize error: {}", e))?,
+            total_lines: 0,
+            tail_start_index: 0,
+            cold_message_count: 0,
+            stripped_line0_keys: Vec::new(),
+            duration_ms: start_time.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let mmap = unsafe {
+        Mmap::map(&file).map_err(|e| format!("Mmap error for [{}]: {}", file_path, e))?
+    };
+
+    let bytes = &mmap[..];
+    let mut line_slices: Vec<&[u8]> = Vec::new();
+    let mut start = 0usize;
+    for nl_pos in memchr_iter(b'\n', bytes) {
+        let line = trim_ascii_whitespace_and_bom(&bytes[start..nl_pos]);
+        if !line.is_empty() {
+            line_slices.push(line);
+        }
+        start = nl_pos + 1;
+    }
+    if start < bytes.len() {
+        let line = trim_ascii_whitespace_and_bom(&bytes[start..]);
+        if !line.is_empty() {
+            line_slices.push(line);
+        }
+    }
+
+    let total_lines = line_slices.len();
+    if total_lines == 0 {
+        let payload = json!({
+            "mode": "chat-tail-fast",
+            "totalLines": 0,
+            "line0": Value::Null,
+            "tailStartIndex": 0,
+            "messages": [],
+            "coldRefs": {
+                "line0StrippedKeys": [],
+                "coldMessageCount": 0
+            }
+        });
+        return Ok(ChatTailFastResult {
+            json_payload: serde_json::to_string(&payload)
+                .map_err(|e| format!("Serialize error: {}", e))?,
+            total_lines: 0,
+            tail_start_index: 0,
+            cold_message_count: 0,
+            stripped_line0_keys: Vec::new(),
+            duration_ms: start_time.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let mut line0: Value = serde_json::from_slice(line_slices[0])
+        .map_err(|e| format!("Invalid Line 0 JSON in [{}]: {}", file_path, e))?;
+
+    let mut stripped_line0_keys: Vec<String> = Vec::new();
+    if let Some(meta_obj) = line0.get_mut("chat_metadata").and_then(|v| v.as_object_mut()) {
+        let keys: Vec<String> = meta_obj.keys().cloned().collect();
+        for key in keys {
+            if let Some(val) = meta_obj.get(&key) {
+                let encoded_len = serde_json::to_vec(val).map(|b| b.len()).unwrap_or(0);
+                if encoded_len > max_field_bytes {
+                    meta_obj.remove(&key);
+                    stripped_line0_keys.push(key);
+                }
+            }
+        }
+        stripped_line0_keys.sort();
+    }
+
+    let msg_count = total_lines.saturating_sub(1);
+    let kept_count = keep_k.min(msg_count);
+    let tail_start_index = total_lines - kept_count;
+    let cold_message_count = tail_start_index.saturating_sub(1);
+
+    let mut messages: Vec<Value> = Vec::with_capacity(kept_count);
+    for slice in &line_slices[tail_start_index..total_lines] {
+        let msg: Value = serde_json::from_slice(slice)
+            .map_err(|e| format!("Invalid message JSON line in [{}]: {}", file_path, e))?;
+        messages.push(msg);
+    }
+
+    let payload = json!({
+        "mode": "chat-tail-fast",
+        "totalLines": total_lines,
+        "line0": line0,
+        "tailStartIndex": tail_start_index,
+        "messages": messages,
+        "coldRefs": {
+            "line0StrippedKeys": stripped_line0_keys,
+            "coldMessageCount": cold_message_count,
+        }
+    });
+
+    let json_payload = serde_json::to_string(&payload)
+        .map_err(|e| format!("Failed to serialize chat-tail-fast payload: {}", e))?;
+    let duration_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(ChatTailFastResult {
+        json_payload,
+        total_lines: total_lines as u32,
+        tail_start_index: tail_start_index as u32,
+        cold_message_count: cold_message_count as u32,
+        stripped_line0_keys,
+        duration_ms,
+    })
+}
+
+#[cfg(not(test))]
+#[napi]
+pub fn read_chat_tail_fast(
+    file_path: String,
+    keep_last_messages: Option<u32>,
+    max_line0_field_bytes: Option<u32>,
+) -> Result<ChatTailFastResult> {
+    read_chat_tail_fast_impl(&file_path, keep_last_messages, max_line0_field_bytes)
+        .map_err(Error::from_reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CHAT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn test_read_chat_tail_fast_empty_and_large_line0_strip() {
+        let id = CHAT_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("st_p18_chat_test_{}_{}", std::process::id(), id));
+        fs::create_dir_all(&root).unwrap();
+
+        let empty_path = root.join("empty.jsonl");
+        fs::write(&empty_path, b"").unwrap();
+        let empty_res = read_chat_tail_fast_impl(empty_path.to_str().unwrap(), Some(15), None).unwrap();
+        assert_eq!(empty_res.total_lines, 0);
+        let empty_json: Value = serde_json::from_str(&empty_res.json_payload).unwrap();
+        assert_eq!(empty_json["mode"], json!("chat-tail-fast"));
+        assert_eq!(empty_json["messages"], json!([]));
+
+        // 120 lines total: line 0 + 119 messages, with oversized multiverse_hypervisor
+        let chat_path = root.join("heavy.jsonl");
+        let big_mvh = "M".repeat(8192);
+        let line0 = json!({
+            "user_name": "Sensei",
+            "character_name": "Tawa",
+            "chat_metadata": {
+                "integrity": "slug-1",
+                "multiverse_hypervisor": { "blob": big_mvh }
+            }
+        });
+        {
+            let mut f = File::create(&chat_path).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&line0).unwrap()).unwrap();
+            for i in 1..120 {
+                let msg = json!({ "name": "Tawa", "mes": format!("msg {}", i) });
+                writeln!(f, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
+            }
+            f.flush().unwrap();
+        }
+        let orig_bytes = fs::read(&chat_path).unwrap();
+
+        let res = read_chat_tail_fast_impl(chat_path.to_str().unwrap(), Some(15), Some(4096)).unwrap();
+        assert_eq!(res.total_lines, 120);
+        assert_eq!(res.tail_start_index, 105);
+        assert_eq!(res.cold_message_count, 104);
+        assert_eq!(res.stripped_line0_keys, vec!["multiverse_hypervisor".to_string()]);
+
+        let parsed: Value = serde_json::from_str(&res.json_payload).unwrap();
+        assert_eq!(parsed["mode"], json!("chat-tail-fast"));
+        assert_eq!(parsed["line0"]["chat_metadata"]["integrity"], json!("slug-1"));
+        assert!(parsed["line0"]["chat_metadata"].get("multiverse_hypervisor").is_none());
+        assert_eq!(parsed["messages"].as_array().unwrap().len(), 15);
+        assert_eq!(parsed["messages"][0]["mes"], json!("msg 105"));
+        assert_eq!(parsed["messages"][14]["mes"], json!("msg 119"));
+        assert_eq!(parsed["coldRefs"]["coldMessageCount"], json!(104));
+
+        // Verify Read-Only invariant: file content untouched and no .meta.json created
+        assert_eq!(fs::read(&chat_path).unwrap(), orig_bytes);
+        assert!(!root.join("heavy.meta.json").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
