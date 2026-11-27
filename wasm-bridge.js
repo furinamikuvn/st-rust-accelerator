@@ -151,196 +151,6 @@ function isWasmReady() {
     return isReady && wasmInstance !== null;
 }
 
-/**
- * Compresses and stores Line 0 (large metadata) into the off-heap WASM vault.
- *
- * @param {string|Uint8Array} line0Data - The metadata string or byte buffer
- * @returns {number} Compressed size in bytes
- */
-function storeLine0InVault(line0Data) {
-    if (!isWasmReady()) return 0;
-    try {
-        const bytes = typeof line0Data === 'string' 
-            ? new TextEncoder().encode(line0Data) 
-            : line0Data;
-        return wasmInstance.vault_store_line0(bytes);
-    } catch (e) {
-        console.warn('[ST-Rust] Error storing Line 0 in vault:', e);
-        return 0;
-    }
-}
-
-/**
- * Decompresses and retrieves Line 0 from the WASM vault.
- *
- * @returns {string|null} Restored metadata JSON string
- */
-function getLine0FromVault() {
-    if (!isWasmReady()) return null;
-    try {
-        const bytes = wasmInstance.vault_get_line0();
-        return new TextDecoder().decode(bytes);
-    } catch (e) {
-        console.warn('[ST-Rust] Error retrieving Line 0 from vault:', e);
-        return null;
-    }
-}
-
-/**
- * Compresses and stores a message at the specified index in the WASM vault.
- *
- * @param {number} index - Message index
- * @param {string|Object|Uint8Array} messageData - Message data payload
- * @returns {number} Compressed size in bytes
- */
-function storeMessageInVault(index, messageData) {
-    if (!isWasmReady()) return 0;
-    try {
-        const bytes = typeof messageData === 'string'
-            ? new TextEncoder().encode(messageData)
-            : (messageData instanceof Uint8Array ? messageData : new TextEncoder().encode(JSON.stringify(messageData)));
-        return wasmInstance.vault_store_message(index, bytes);
-    } catch (e) {
-        console.warn(`[ST-Rust] Error storing message [${index}] in vault:`, e);
-        return 0;
-    }
-}
-
-/**
- * Decompresses and retrieves a message from the WASM vault by index.
- *
- * @param {number} index - Message index
- * @returns {Object|null} Parsed message object
- */
-function getMessageFromVault(index) {
-    if (!isWasmReady()) return null;
-    try {
-        const bytes = wasmInstance.vault_get_message(index);
-        const str = new TextDecoder().decode(bytes);
-        return JSON.parse(str);
-    } catch (e) {
-        console.warn(`[ST-Rust] Error retrieving message [${index}] from vault:`, e);
-        return null;
-    }
-}
-
-/**
- * Assembles and decodes specified message indices directly within WASM memory.
- *
- * @param {number[]} indices - Array of message indices to assemble
- * @returns {string|null} Serialized JSON array string
- */
-function assembleContextFromVault(indices) {
-    if (!isWasmReady()) return null;
-    try {
-        const bytes = wasmInstance.vault_assemble_context(indices);
-        return new TextDecoder().decode(bytes);
-    } catch (e) {
-        console.warn('[ST-Rust] Error assembling context from vault:', e);
-        return null;
-    }
-}
-
-/**
- * Compiles an Aho-Corasick automaton from Worldbook JSON data.
- *
- * @param {string|Object} worldbookJsonOrObject - Worldbook data
- * @returns {number} Number of keywords compiled
- */
-function buildWorldbookMatcher(worldbookJsonOrObject) {
-    if (!isWasmReady()) return 0;
-    try {
-        const jsonStr = typeof worldbookJsonOrObject === 'string'
-            ? worldbookJsonOrObject
-            : JSON.stringify(worldbookJsonOrObject);
-        return wasmInstance.build_worldbook_matcher(jsonStr);
-    } catch (e) {
-        console.warn('[ST-Rust] Error building Worldbook matcher:', e);
-        return 0;
-    }
-}
-
-/**
- * Scans text using Aho-Corasick algorithm in O(N + M) complexity.
- *
- * @param {string} haystack - Target text to scan
- * @returns {Array} List of matched keyword structures
- */
-function scanWorldbookFast(haystack) {
-    if (!isWasmReady()) return [];
-    try {
-        return wasmInstance.scan_worldbook_text(haystack);
-    } catch (e) {
-        console.warn('[ST-Rust] Error scanning Worldbook keywords:', e);
-        return [];
-    }
-}
-
-/**
- * Computes an estimated token count for the given text.
- *
- * @param {string} text - Input text
- * @returns {number} Token count estimate
- */
-function countTokens(text) {
-    if (!isWasmReady()) {
-        return Math.ceil((text || '').length / 3.5);
-    }
-    try {
-        return wasmInstance.count_tokens(text || '');
-    } catch (_) {
-        return Math.ceil((text || '').length / 3.5);
-    }
-}
-
-/**
- * Trims message list to fit within maxTokens budget.
- *
- * @param {Array|string} messages - Message array or JSON string
- * @param {number} maxTokens - Maximum allowed token budget
- * @param {number} [reserveTokens=0] - Tokens reserved for generation
- * @param {boolean} [keepFirst=true] - Whether to preserve the initial prompt message
- * @returns {Object} Result structure with kept_indices, total_kept_tokens, dropped_count
- */
-function trimContextBudget(messages, maxTokens, reserveTokens = 0, keepFirst = true) {
-    if (!isWasmReady()) {
-        const list = Array.isArray(messages) ? messages : [];
-        return { kept_indices: list.map((_, i) => i), total_kept_tokens: 0, dropped_count: 0 };
-    }
-    try {
-        const jsonStr = typeof messages === 'string' ? messages : JSON.stringify(messages);
-        return wasmInstance.trim_context_budget(jsonStr, maxTokens, reserveTokens, keepFirst);
-    } catch (e) {
-        console.warn('[ST-Rust] Error trimming context budget:', e);
-        const list = Array.isArray(messages) ? messages : [];
-        return { kept_indices: list.map((_, i) => i), total_kept_tokens: 0, dropped_count: 0 };
-    }
-}
-
-/**
- * Retrieves memory statistics from the WASM vault.
- *
- * @returns {Object|null} Vault statistics
- */
-function getVaultStats() {
-    if (!isWasmReady()) return null;
-    try {
-        return wasmInstance.vault_get_stats();
-    } catch (_) {
-        return null;
-    }
-}
-
-/**
- * Clears all data cached within the WASM vault.
- */
-function clearVault() {
-    if (!isWasmReady()) return;
-    try {
-        wasmInstance.vault_clear();
-    } catch (_) {}
-}
-
 function assertP10Ready() {
     if (!isWasmReady()) {
         throw new Error('WASM Streaming Engine v3 is not initialized; await initWasm() first');
@@ -626,21 +436,136 @@ function createStreamingHasher() {
     };
 }
 
+function isSimd128Enabled() {
+    assertP10Ready();
+    return Boolean(wasmInstance.wasm_simd128_enabled());
+}
+
+function ringArenaInit(capBytes = 32 * 1024 * 1024) {
+    assertP10Ready();
+    return wasmInstance.ring_arena_init(capBytes >>> 0);
+}
+
+function ringArenaPut(hash64Hex, data, flags = 0) {
+    assertP10Ready();
+    const u8 = toUtf8Bytes(data);
+    const inCap = wasmInstance.wasm_in_cap();
+    if (u8.byteLength <= inCap) {
+        const mem = wasmInstance.get_wasm_memory();
+        const inPtr = wasmInstance.wasm_in_ptr();
+        new Uint8Array(mem.buffer, inPtr, u8.byteLength).set(u8);
+        return wasmInstance.ring_arena_put_in_buf(String(hash64Hex), flags & 0xff, u8.byteLength);
+    }
+    return wasmInstance.ring_arena_put(String(hash64Hex), flags & 0xff, u8);
+}
+
+function ringArenaGet(hash64Hex) {
+    assertP10Ready();
+    const len = wasmInstance.ring_arena_get_to_out_buf(String(hash64Hex));
+    if (len >= 0) {
+        const mem = wasmInstance.get_wasm_memory();
+        const outPtr = wasmInstance.wasm_out_ptr();
+        return new Uint8Array(mem.buffer, outPtr, len).slice();
+    }
+    const res = wasmInstance.ring_arena_get(String(hash64Hex));
+    if (res === undefined || res === null) return null;
+    return res instanceof Uint8Array ? res : new Uint8Array(res);
+}
+
+function ringArenaPutStored(hash64Hex, data, flags = 0) {
+    assertP10Ready();
+    const u8 = toUtf8Bytes(data);
+    return wasmInstance.ring_arena_put_stored(String(hash64Hex), flags & 0xff, u8);
+}
+
+function ringArenaGetStored(hash64Hex) {
+    assertP10Ready();
+    const res = wasmInstance.ring_arena_get_stored(String(hash64Hex));
+    if (res === undefined || res === null) return null;
+    return res instanceof Uint8Array ? res : new Uint8Array(res);
+}
+
+function ringArenaEvictHash(hash64Hex) {
+    assertP10Ready();
+    return wasmInstance.ring_arena_evict_hash(String(hash64Hex));
+}
+
+function ringArenaClear() {
+    assertP10Ready();
+    wasmInstance.ring_arena_clear();
+}
+
+function ringArenaStats() {
+    assertP10Ready();
+    return wasmInstance.ring_arena_stats();
+}
+
+function rewriteSrcdoc(htmlInput, options = {}) {
+    assertP10Ready();
+    const u8 = toUtf8Bytes(htmlInput);
+    const minStyleBytes = Number(options.minStyleBytes ?? 256) >>> 0;
+    const minDataUriBytes = Number(options.minDataUriBytes ?? 1024) >>> 0;
+    const hoistStyles = options.hoistStyles !== false ? 1 : 0;
+    const hoistDataUris = options.hoistDataUris !== false ? 2 : 0;
+    const hoistTailwind = options.hoistTailwind !== false ? 4 : 0;
+    const flags = options.flags !== undefined ? (Number(options.flags) >>> 0) : (hoistStyles | hoistDataUris | hoistTailwind);
+
+    const inCap = wasmInstance.wasm_in_cap();
+    let meta;
+    if (u8.byteLength <= inCap) {
+        const memBefore = wasmInstance.get_wasm_memory();
+        const inPtr = wasmInstance.wasm_in_ptr();
+        new Uint8Array(memBefore.buffer, inPtr, u8.byteLength).set(u8);
+        meta = wasmInstance.rewrite_srcdoc_in_buf(u8.byteLength, minStyleBytes, minDataUriBytes, flags);
+    } else {
+        meta = wasmInstance.rewrite_srcdoc_bytes(u8, minStyleBytes, minDataUriBytes, flags);
+    }
+
+    // Re-read WebAssembly.Memory buffer AFTER WASM call in case aux/scratch grew linear memory
+    const memAfter = wasmInstance.get_wasm_memory();
+    const buf = memAfter.buffer;
+    const auxPtr = meta.auxLen > 0 ? wasmInstance.wasm_rewriter_aux_ptr() : 0;
+    const outPtr = wasmInstance.wasm_out_ptr();
+
+    const rewrittenHtmlBytes = meta.inAux
+        ? new Uint8Array(buf, auxPtr + meta.htmlOffset, meta.outLen).slice()
+        : new Uint8Array(buf, outPtr, meta.outLen).slice();
+
+    const styles = (meta.styles || []).map((s) => ({
+        hash: s.hash,
+        rawBytes: s.rawBytes,
+        cssBytes: new Uint8Array(buf, auxPtr + s.offset, s.len).slice(),
+    }));
+
+    const dataUris = (meta.dataUris || []).map((d) => ({
+        index: d.index,
+        placeholder: d.placeholder,
+        cacheKey: d.cacheKey,
+        mimeType: d.mimeType,
+        rawLen: d.rawLen,
+        decodedBytes: new Uint8Array(buf, auxPtr + d.offset, d.len).slice(),
+    }));
+
+    return {
+        bypassed: Boolean(meta.bypassed),
+        rewrittenHtmlBytes,
+        hasTailwindCdn: Boolean(meta.hasTailwindCdn),
+        tailwindScriptSrc: meta.tailwindScriptSrc || '',
+        hasDynamicTailwindConfig: Boolean(meta.hasDynamicTailwindConfig),
+        tailwindClassSignature: meta.tailwindClassSignature || 'empty',
+        tailwindTokensText: meta.tailwindTokensText || '',
+        needsCanvasPatch: Boolean(meta.needsCanvasPatch),
+        styleCount: meta.styleCount || 0,
+        dataUriCount: meta.dataUriCount || 0,
+        styles,
+        dataUris,
+    };
+}
+
 export {
     initWasm,
     isWasmReady,
     setWasmEnabled,
-    storeLine0InVault,
-    getLine0FromVault,
-    storeMessageInVault,
-    getMessageFromVault,
-    assembleContextFromVault,
-    buildWorldbookMatcher,
-    scanWorldbookFast,
-    countTokens,
-    trimContextBudget,
-    getVaultStats,
-    clearVault,
     getWasmCoreVersion,
     getG0Constants,
     getWasmMemory,
@@ -656,4 +581,14 @@ export {
     hashXxh64Hex,
     hashBlake3Hex,
     createStreamingHasher,
+    isSimd128Enabled,
+    ringArenaInit,
+    ringArenaPut,
+    ringArenaGet,
+    ringArenaPutStored,
+    ringArenaGetStored,
+    ringArenaEvictHash,
+    ringArenaClear,
+    ringArenaStats,
+    rewriteSrcdoc,
 };

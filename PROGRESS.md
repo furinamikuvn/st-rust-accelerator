@@ -1,6 +1,6 @@
 # PROGRESS — ST-RUST-ACCELERATOR (Nhánh `v4-zero-tradeoff`)
 
-## Phase Hiện Tại: **P17 — Rust WASM `simd128` Core, In-Memory LZ4 Ring Arena & HTML Rewriter** *(⚪ Chờ lệnh Sensei)*
+## Phase Hiện Tại: **P18 — Dual-Gear Auto-Detect & Read-Only Rust Native (`rayon` + `mmap`)** *(⚪ Chờ lệnh Sensei)*
 
 ---
 
@@ -17,8 +17,8 @@
 
 | Phase | Tên Nghiệp Vụ | Cổng | Trạng Thái | Commit Hash | Chỉ Tiêu Nghiệm Thu Bắt Buộc |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **P16** | **Khóa Hợp Đồng v4, Tắt Mặc Định ROM/OPFS & Tinh Gọn Main-Thread WASM** | `G0` | 🟢 Hoàn tất | `P16` | Đóng băng `docs/G0_V4_CONTRACT.md`; `ROM OPFS/IDB = 0 B` mặc định (`storagePreference='memory'`, `lz4`, `32 MiB` Ring Arena); gỡ `initWasm()` khỏi `index.js` (`0` WASM Main Thread); hạ `characterCache` xuống `<= 8 MiB`; giữ 100% Fail-Closed SHA-256 (`test_p16` 6/6, `test_p9` 8/8, `test_p10` 5/5, `test_p11` 7/7, `test_p12` 5/5, `test_p13` 4/4, `test_p14` 6/6, `test_p15` 6/6, `test_p8` 6/6 PASS). |
-| **P17** | **Rust WASM `simd128` Core, In-Memory LZ4 Ring Arena & HTML Rewriter** | `G1-A` | ⚪ Chờ duyệt | `-` | Bật `+simd128`, gỡ dead-code V2 (`aho_worldbook`, `simd_tokenizer`, `lz4_chat_vault`) & Zstd đường nóng; cài `in_ram_vault.rs` (`<= 32 MiB` phẳng) & `simd_html_rewriter.rs` (`>= 3x` nhanh hơn JS RegExp, 100% parity); `cargo test` + `test_p17_wasm_simd.js` PASS. |
+| **P16** | **Khóa Hợp Đồng v4, Tắt Mặc Định ROM/OPFS & Tinh Gọn Main-Thread WASM** | `G0` | 🟢 Hoàn tất | `bac3e56` | Đóng băng `docs/G0_V4_CONTRACT.md`; `ROM OPFS/IDB = 0 B` mặc định (`storagePreference='memory'`, `lz4`, `32 MiB` Ring Arena); gỡ `initWasm()` khỏi `index.js` (`0` WASM Main Thread); hạ `characterCache` xuống `<= 8 MiB`; giữ 100% Fail-Closed SHA-256 (`test_p16` 6/6, `test_p9` 8/8, `test_p10` 5/5, `test_p11` 7/7, `test_p12` 5/5, `test_p13` 4/4, `test_p14` 6/6, `test_p15` 6/6, `test_p8` 6/6 PASS). |
+| **P17** | **Rust WASM `simd128` Core, In-Memory LZ4 Ring Arena & HTML Rewriter** | `G1-A` | 🟢 Hoàn tất | `P17` | Bật `+simd128` (`0xFD`, `pkg/pkg-node` = `313.1 KiB`, `SharedArrayBuffer=false`, `initLinear=1.13 MiB`); gỡ 3 module V2 (`aho_worldbook_scanner.rs`, `simd_tokenizer.rs`, `lz4_chat_vault.rs`) & lazy-isolate Zstd; cài `in_ram_vault.rs` (`<= 32 MiB`, `1,000` chu kỳ put/get/evict `0 B` rò slab/linear) & `simd_html_rewriter.rs` (`100%` parity, **`14.58x`** speedup vs JS RegExp trên `168.1 KiB` HUD); `cargo test` (6/6, 0 warnings) + 10/10 Node suites (`test_p17` + `test_p8..p16`) PASS. |
 | **P18** | **Dual-Gear Auto-Detect & Read-Only Rust Native (`rayon` + `mmap`)** | `-` | ⚪ Chờ duyệt | `-` | Nâng cấp `st-server-addon` (`characters-all-fast` chuẩn `toShallow` + `chat-tail-fast` Read-Only, `0` ghi đè file); nối Dual-Gear auto-detect ở `index.js`; **Chrome CDP Live ST**: Boot Gear 2 nhanh hơn Baseline (`Delta < 0%`), `Boot JSHeap -80%+`, Gear 1 fallback PASS. |
 | **P19** | **Phục Hồi 120Hz FPS: `UnifiedChatObserver`, `ResizeObserver` Scroller & Iframe-Only `rAF`** | `-` | ⚪ Chờ duyệt | `-` | Xóa `IframeLazyMounter`; hợp nhất 1 `UnifiedChatObserver` (bỏ qua text stream); gỡ bọc `window.rAF` trang chính khỏi `CanvasThrottler`; nâng cấp `VirtualScroller` dùng `ResizeObserver` + Scroll Anchoring; gỡ `ProxyVariableGuard` hot path; **Chrome CDP** verify `0` throttle `window.rAF` & scroll mượt không reflow. |
 | **P20** | **Seamless HUD Engine: Rust SIMD `srcdoc` Rewriter & `Invisible Auto-Wake` Pool** | `G1-B` | ⚪ Chờ duyệt | `-` | Nối `simd_html_rewriter` vào `IframeAssetHoister`; nâng `IframePoolManager` lên `4` slots, xóa 100% nút `Ngủ đông`, cài Double-Buffered Auto-Wake (`150 ms` dwell / `pointerenter`, `0 ms` chớp trắng); **Chrome CDP** 25 HUDs `0` rò `Documents`/`Frames` sau 50 chu kỳ. |
@@ -27,18 +27,18 @@
 
 ---
 
-## Việc Cần Làm Ở Phase `P16` (Cổng `G0`) — Đã Nghiệm Thu
-- [x] Soạn và đóng băng [docs/G0_V4_CONTRACT.md](./docs/G0_V4_CONTRACT.md) (Worker LZ4 Ring Arena ABI `<= 32 MiB`, Read-Only Server Plugin endpoints `/characters-all-fast` chuẩn `toShallow` & `/chat-tail-fast`, `UnifiedChatObserver` event contract, `DoubleBufferedAutoWake` state transitions).
-- [x] Cập nhật `vault-client.js`, `vault-worker.js`, `index.js` chuyển chế độ mặc định sang `storagePreference = 'memory'` + `codecPreference = 'lz4'` + In-Memory LZ4 Ring Arena (`<= 32 MiB`, `0 B` OPFS/IDB ROM mặc định, giữ opt-in compatibility).
-- [x] Loại bỏ lời gọi `initWasm()` trùng lặp trên Main Thread tại `index.js`, chuyển `protectActiveChatTail` sang `fastHash64Hex` thuần JS không phụ thuộc bản WASM thứ hai trên Main Thread.
-- [x] Thu gọn trần `RehydrationGuard.characterCache` từ `64 MiB` xuống `<= 8 MiB` (kể cả qua `applyMergeAttributes`) và giữ nguyên 100% bảo vệ Fail-Closed SHA-256 cho `/api/characters/edit`, `#character_json_data`, `/api/chats/save`.
-- [x] Viết `test_p16_g0_zero_rom.js` (6/6 PASS) và chạy kiểm chứng hồi quy toàn bộ Node suite (`test_p9`..`test_p15`, `test_p8`) đạt PASS 100%, `D:\ST\SillyTavern` sạch nguyên vẹn.
+## Việc Cần Làm Ở Phase `P17` (Cổng `G1-A`) — Đã Nghiệm Thu
+- [x] Tạo `.cargo/config.toml` bật `target-feature=+simd128`, gỡ 3 module V2 dead-code (`aho_worldbook_scanner.rs`, `simd_tokenizer.rs`, `lz4_chat_vault.rs`) + crate `aho-corasick` thừa, và lazy-isolate Zstd khỏi đường nóng (`initLinear` giảm từ `4.94 MiB` xuống `1.13 MiB`, WASM `470 KiB` xuống `313.1 KiB`).
+- [x] Xây dựng [in_ram_vault.rs](file:///d:/st-rust-accelerator/crates/st-wasm-core/src/in_ram_vault.rs) (`InRamRingArena` slab 4 KiB + superblock 256 KiB lazy, `<= 32 MiB`, `0 B` leak qua 1.000 chu kỳ put/evict) và nối vào `MemoryStv3Backend` của `vault-worker.js` (`ROM = 0 B`).
+- [x] Xây dựng [simd_html_rewriter.rs](file:///d:/st-rust-accelerator/crates/st-wasm-core/src/simd_html_rewriter.rs) + nối RPC `REWRITE_SRCDOC` trong `vault-worker.js` / `vault-client.js` / `wasm-bridge.js` (`100%` parity với `iframe-asset-hoister.js`, tốc độ nhanh hơn `14.58x` trên HUD `168.1 KiB`).
+- [x] Biên dịch đồng bộ `pkg/` (`--target web`) & `pkg-node/` (`--target nodejs`) với `SharedArrayBuffer = false` và `0` cảnh báo biên dịch.
+- [x] Nghiệm thu `cargo test -p st-wasm-core` (6/6) + `test_p17_wasm_simd.js` (6/6) + toàn bộ 9 suite hồi quy `test_p8..p16` (`node --expose-gc`) PASS 100%, `D:\ST\SillyTavern` sạch nguyên vẹn.
 
 ---
 
 ## Nhật Ký Handoff Giữa Các Phiên (5 Dòng Tiêu Chuẩn)
-- **Phiên gần nhất hoàn tất**: Phase `P16` (Cổng `G0`) trên nhánh `v4-zero-tradeoff`.
-- **Đã làm xong**: Đóng băng `docs/G0_V4_CONTRACT.md`; chuyển mặc định `VaultClient`/`vault-worker.js`/`index.js` sang `Zero-ROM` (`storagePreference = 'memory'`, `lz4`, Ring Arena `<= 32 MiB`, `0` OPFS/IDB touches); gỡ hoàn toàn `initWasm()` khỏi `index.js` (1 WASM instance duy nhất trong Worker); hạ `RehydrationGuard.characterCache` xuống `<= 8 MiB`; PASS 100% `test_p16_g0_zero_rom.js` (6/6) cùng toàn bộ hồi quy `test_p8..test_p15` (`node --expose-gc`).
-- **File bị biến đổi**: `docs/G0_V4_CONTRACT.md`, `vault-client.js`, `vault-worker.js`, `index.js`, `rehydration-guard.js`, `test_p16_g0_zero_rom.js`, `test_p11_worker_vault.js`, `test_p15_redteam_e2e.js`, `PROGRESS.md`.
-- **Việc phiên tới cần làm ngay**: Sau khi nhận lệnh Sensei, mở Phase `P17` (Cổng `G1-A`): bật `target-feature=+simd128` trong `crates/st-wasm-core`, gỡ dead-code V2 (`aho_worldbook_scanner.rs`, `simd_tokenizer.rs`, `lz4_chat_vault.rs`) & Zstd hot-path, cài `in_ram_vault.rs` + `simd_html_rewriter.rs`, build `pkg/` & `pkg-node/` và nghiệm thu `cargo test` + `test_p17_wasm_simd.js`.
-- **Cảnh báo rủi ro**: Luôn giữ `storagePreference='memory'` là mặc định Zero-ROM; mọi test legacy cần OPFS/IDB phải truyền `storagePreference` tường minh; không chỉnh sửa `D:\ST\SillyTavern`, `main`, hay `v3-breakthrough`.
+- **Phiên gần nhất hoàn tất**: Phase `P17` (Cổng `G1-A`) trên nhánh `v4-zero-tradeoff`.
+- **Đã làm xong**: Bật `+simd128` (`0xFD`), gỡ sạch 3 module V2 + lazy-isolate Zstd (`313.1 KiB` WASM, `1.13 MiB` initLinear), cài `in_ram_vault.rs` (`<= 32 MiB` Ring Arena, `0 B` leak sau 1.000 chu kỳ) nối vào `MemoryStv3Backend`, cài `simd_html_rewriter.rs` + RPC `REWRITE_SRCDOC` (`14.58x` speedup vs JS RegExp, 100% parity), build đồng bộ `pkg/` + `pkg-node/`, PASS `cargo test` (6/6) + 10/10 Node suites (`test_p17`, `test_p16`, `test_p8..p15`).
+- **File bị biến đổi**: `.cargo/config.toml`, `crates/st-wasm-core/Cargo.toml`, `crates/st-wasm-core/src/{lib,arena,constants,stv3_codec,in_ram_vault,simd_html_rewriter}.rs` (xóa 3 file V2), `pkg/*`, `pkg-node/*`, `wasm-bridge.js`, `vault-worker.js`, `vault-client.js`, `test_p10_wasm_streaming.js`, `test_p11_worker_vault.js`, `test_p17_wasm_simd.js`, `PROGRESS.md`.
+- **Việc phiên tới cần làm ngay**: Sau khi nhận lệnh Sensei, mở Phase `P18` (`Dual-Gear Auto-Detect & Read-Only Rust Native`): nâng cấp `crates/st-server-addon` (`scan_characters_shallow_batch` chuẩn `toShallow` + `read_chat_tail_fast` Read-Only `mmap` + `rayon`), đăng ký `POST /characters-all-fast` & `/chat-tail-fast` ở `server-plugin/index.js`, nối Dual-Gear auto-detect ở `index.js`, đồng bộ plugin và đo Chrome CDP Live ST đối chứng Gear 2 vs Baseline & Gear 1 fallback.
+- **Cảnh báo rủi ro**: Giữ `MemoryStv3Backend` làm mặc định `0 B` ROM (`test_p11` đã truyền `storagePreference: 'auto'` tường minh cho các bài test OPFS/IDB); tại `P18` tuyệt đối chỉ dùng Rust Native cho luồng ĐỌC Read-Only (`0` ghi file từ N-API), không sửa `D:\ST\SillyTavern` core.

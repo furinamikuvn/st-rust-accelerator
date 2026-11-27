@@ -74,37 +74,49 @@ impl HashStreamState {
 }
 
 pub struct Stv3CodecState {
-    compressor: Compressor,
+    compressor: Option<Compressor>,
     current_level: i32,
-    decompressor: Decompressor,
+    decompressor: Option<Decompressor>,
     scratch: Vec<u8>,
 }
 
 impl Stv3CodecState {
     pub fn new() -> Self {
-        let level = 3;
-        let cfg = safe_zstd_config(level);
-        let compressor = Compressor::new(cfg).expect("validated default zstd config");
         Self {
-            compressor,
-            current_level: level,
-            decompressor: Decompressor::new(),
-            scratch: Vec::with_capacity(CODEC_SCRATCH_CAP),
+            compressor: None,
+            current_level: 0,
+            decompressor: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn ensure_scratch(&mut self) {
+        if self.scratch.capacity() < CODEC_SCRATCH_CAP {
+            self.scratch.reserve(CODEC_SCRATCH_CAP - self.scratch.len());
         }
     }
 
     fn ensure_compressor_level(&mut self, requested_level: i32) -> Result<(), String> {
         let clamped = requested_level.clamp(1, 5);
-        if clamped != self.current_level {
+        if self.compressor.is_none() || clamped != self.current_level {
             let cfg = safe_zstd_config(clamped);
-            self.compressor = Compressor::new(cfg)
-                .map_err(|e| format!("Failed to configure Zstd compressor: {:?}", e))?;
+            self.compressor = Some(
+                Compressor::new(cfg)
+                    .map_err(|e| format!("Failed to configure Zstd compressor: {:?}", e))?,
+            );
             self.current_level = clamped;
         }
         Ok(())
     }
 
-    /// Compresses `src` with RFC 8878 Zstd into `dst`, bounding all temporary allocations inside pre-reserved `scratch`.
+    fn ensure_decompressor(&mut self) -> &mut Decompressor {
+        if self.decompressor.is_none() {
+            self.decompressor = Some(Decompressor::new());
+        }
+        self.decompressor.as_mut().unwrap()
+    }
+
+    /// Compresses `src` with RFC 8878 Zstd into `dst`, bounding all temporary allocations inside lazily allocated `scratch`.
     pub fn compress_zstd_into(
         &mut self,
         src: &[u8],
@@ -112,8 +124,11 @@ impl Stv3CodecState {
         dst: &mut [u8],
     ) -> Result<usize, String> {
         self.ensure_compressor_level(level)?;
+        self.ensure_scratch();
         self.scratch.clear();
         self.compressor
+            .as_mut()
+            .unwrap()
             .compress(src, None, &mut self.scratch)
             .map_err(|e| format!("Zstd compression error: {:?}", e))?;
 
@@ -131,10 +146,14 @@ impl Stv3CodecState {
 
     /// Decompresses RFC 8878 Zstd frame(s) from `src` into `dst`, strictly enforcing `dst.len()` capacity cap.
     pub fn decompress_zstd_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, String> {
+        self.ensure_scratch();
         self.scratch.clear();
         let cap = dst.len();
+        let _ = self.ensure_decompressor();
         let written = self
             .decompressor
+            .as_mut()
+            .unwrap()
             .decompress(src, None, cap, &mut self.scratch)
             .map_err(|e| format!("Zstd decompression error: {:?}", e))?;
         if written > dst.len() {
@@ -149,7 +168,8 @@ impl Stv3CodecState {
     }
 
     /// Encodes `raw` into `.stv3` container (32-byte header + compressed or raw payload) inside `out_buf`.
-    /// Automatically falls back to `CODEC_RAW_UTF8` if compression does not reduce size.
+    /// Uses zero-allocation `lz4_flex::block::compress_into` on the v4 LZ4 hot path and falls back
+    /// to `CODEC_RAW_UTF8` if compression does not reduce size.
     pub fn encode_stv3_into(
         &mut self,
         raw: &[u8],
@@ -175,8 +195,14 @@ impl Stv3CodecState {
         match codec_pref {
             CODEC_ZSTD => {
                 self.ensure_compressor_level(3)?;
+                self.ensure_scratch();
                 self.scratch.clear();
-                if self.compressor.compress(raw, None, &mut self.scratch).is_ok()
+                if self
+                    .compressor
+                    .as_mut()
+                    .unwrap()
+                    .compress(raw, None, &mut self.scratch)
+                    .is_ok()
                     && self.scratch.len() < raw.len()
                     && OPFS_HEADER_SIZE + self.scratch.len() <= out_buf.len()
                 {
@@ -185,12 +211,13 @@ impl Stv3CodecState {
                 }
             }
             CODEC_LZ4 => {
-                let comp = lz4_flex::block::compress(raw);
-                if comp.len() < raw.len() && OPFS_HEADER_SIZE + comp.len() <= out_buf.len() {
-                    self.scratch.clear();
-                    self.scratch.extend_from_slice(&comp);
-                    chosen_codec = CODEC_LZ4;
-                    payload_len = self.scratch.len();
+                if let Ok(comp_len) =
+                    lz4_flex::block::compress_into(raw, &mut out_buf[OPFS_HEADER_SIZE..])
+                {
+                    if comp_len < raw.len() && OPFS_HEADER_SIZE + comp_len <= out_buf.len() {
+                        chosen_codec = CODEC_LZ4;
+                        payload_len = comp_len;
+                    }
                 }
             }
             CODEC_RAW_UTF8 => {}
@@ -214,7 +241,7 @@ impl Stv3CodecState {
 
         if chosen_codec == CODEC_RAW_UTF8 {
             out_buf[OPFS_HEADER_SIZE..OPFS_HEADER_SIZE + raw.len()].copy_from_slice(raw);
-        } else {
+        } else if chosen_codec == CODEC_ZSTD {
             out_buf[OPFS_HEADER_SIZE..OPFS_HEADER_SIZE + payload_len]
                 .copy_from_slice(&self.scratch[..payload_len]);
         }
@@ -267,17 +294,15 @@ impl Stv3CodecState {
                 len
             }
             CODEC_LZ4 => {
-                let decoded = lz4_flex::block::decompress(payload, raw_len)
+                let dec_len = lz4_flex::block::decompress_into(payload, &mut out_buf[..raw_len])
                     .map_err(|e| format!("LZ4 decode error: {}", e))?;
-                if decoded.len() != raw_len {
+                if dec_len != raw_len {
                     return Err(format!(
                         "LZ4 decoded length mismatch: decoded {} != raw {}",
-                        decoded.len(),
-                        raw_len
+                        dec_len, raw_len
                     ));
                 }
-                out_buf[..raw_len].copy_from_slice(&decoded);
-                raw_len
+                dec_len
             }
             unknown => return Err(format!("Unknown STV3 codec byte: {}", unknown)),
         };

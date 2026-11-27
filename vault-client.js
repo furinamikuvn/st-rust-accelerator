@@ -141,6 +141,7 @@ class VaultClient {
                     ...this.lastStats,
                     initialized: true,
                     storageBackend: res.storageBackend,
+                    simd128Enabled: Boolean(res.simd128Enabled),
                     zeroRomMode: Boolean(res.zeroRomMode ?? (res.storageBackend === 'memory')),
                     romBytesUsed: Number(res.romBytesUsed ?? 0),
                     arenaMaxBytes: effectiveCap,
@@ -150,6 +151,7 @@ class VaultClient {
                     opfsSupported: Boolean(res.opfsSupported),
                     hasSharedArrayBuffer: Boolean(res.hasSharedArrayBuffer),
                     linearMemoryBytes: Number(res.linearMemoryBytes || 0),
+                    ringArena: res.ringArena || null,
                 };
                 return true;
             } catch (err) {
@@ -507,6 +509,37 @@ class VaultClient {
         const res = await this._sendRpc('COMPACT_PACK', { force: Boolean(force) }, [], Math.max(this.rpcTimeoutMs, 30000));
         this.refreshStats().catch(() => {});
         return res;
+    }
+
+    async rewriteSrcdoc(htmlInput, options = {}) {
+        if (!this.isReady() && !(await this.ensureReady())) return null;
+        let u8;
+        if (typeof htmlInput === 'string') {
+            u8 = textEncoder.encode(htmlInput);
+        } else if (htmlInput instanceof Uint8Array) {
+            u8 = htmlInput.byteOffset === 0 && htmlInput.byteLength === htmlInput.buffer.byteLength
+                ? htmlInput
+                : htmlInput.slice();
+        } else if (htmlInput instanceof ArrayBuffer) {
+            u8 = new Uint8Array(htmlInput.slice(0));
+        } else {
+            return null;
+        }
+        const ab = u8.buffer;
+        return this._sendRpc(
+            'REWRITE_SRCDOC',
+            {
+                htmlBytes: ab,
+                minStyleBytes: options.minStyleBytes ?? 256,
+                minDataUriBytes: options.minDataUriBytes ?? 1024,
+                hoistStyles: options.hoistStyles !== false,
+                hoistDataUris: options.hoistDataUris !== false,
+                hoistTailwind: options.hoistTailwind !== false,
+                flags: options.flags,
+            },
+            [ab],
+            this.rpcTimeoutMs
+        );
     }
 
     async refreshStats() {

@@ -14,6 +14,14 @@ import {
     stv3EncodeChunk,
     stv3DecodeChunk,
     stv3InspectHeader,
+    isSimd128Enabled,
+    ringArenaInit,
+    ringArenaPutStored,
+    ringArenaGetStored,
+    ringArenaEvictHash,
+    ringArenaClear,
+    ringArenaStats,
+    rewriteSrcdoc,
 } from './wasm-bridge.js';
 
 const encoder = new TextEncoder();
@@ -638,36 +646,41 @@ class IndexedDbBackend {
 }
 
 /**
- * Pure In-Memory Compressed `.stv3` Fallback Backend (used only when OPFS & IndexedDB are absent).
+ * Zero-ROM In-Memory Ring Arena Backend (`memory`, <= 32 MiB) backed by Rust WASM slab pages.
  */
 class MemoryStv3Backend {
-    constructor() {
+    constructor(capBytes = 32 * 1024 * 1024) {
         this.name = 'memory';
-        this.blobs = new Map();
+        this.capBytes = capBytes;
         this.manifest = null;
     }
 
-    async init() {}
+    async init() {
+        ringArenaInit(this.capBytes);
+    }
     async beginBatch() {}
     async endBatch() {}
     async loadManifest() { return this.manifest; }
     async saveManifest(manifest) { this.manifest = manifest; }
     async putBlob(hash64, containerBytes) {
-        const copy = new Uint8Array(containerBytes);
-        this.blobs.set(hash64, copy);
-        return { storage: 'memory', file: hash64, offset: 0, length: copy.byteLength };
+        const u8 = toUint8Array(containerBytes);
+        ringArenaPutStored(hash64, u8, 0);
+        return { storage: 'memory', file: hash64, offset: 0, length: u8.byteLength };
     }
     async getBlob(entry) {
-        return entry ? (this.blobs.get(entry.file) || null) : null;
+        if (!entry || !entry.file) return null;
+        return ringArenaGetStored(entry.file);
     }
     async deleteBlob(entry) {
-        if (entry) this.blobs.delete(entry.file);
+        if (entry && entry.file) {
+            ringArenaEvictHash(entry.file);
+        }
     }
     async compactPack() {
         return { compactedFiles: 0, reclaimedBytes: 0 };
     }
     async close() {
-        this.blobs.clear();
+        ringArenaClear();
         this.manifest = null;
     }
 }
@@ -1709,8 +1722,11 @@ export function createVaultWorkerRuntime(overrides = {}) {
 
     async function selectStorageBackend(preference = 'memory') {
         const pref = preference || 'memory';
+        const memoryCap = opfsMaxCompressedBytes > 0
+            ? Math.min(opfsMaxCompressedBytes, MEMORY_BACKEND_MAX_COMPRESSED_BYTES)
+            : MEMORY_BACKEND_MAX_COMPRESSED_BYTES;
         if (pref === 'memory') {
-            const mem = new MemoryStv3Backend();
+            const mem = new MemoryStv3Backend(memoryCap);
             await mem.init();
             return mem;
         }
@@ -1745,7 +1761,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
             } catch (_) {}
         }
 
-        const mem = new MemoryStv3Backend();
+        const mem = new MemoryStv3Backend(memoryCap);
         await mem.init();
         return mem;
     }
@@ -2039,6 +2055,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
                     const effectiveCap = getEffectiveMaxCompressedBytes();
                     return wrapOk({
                         coreVersion: getWasmCoreVersion(),
+                        simd128Enabled: isSimd128Enabled(),
                         storageBackend: backend.name,
                         zeroRomMode: isMemoryBackend(),
                         romBytesUsed: isMemoryBackend() ? 0 : manifest.metrics.totalCompressedBytes,
@@ -2047,6 +2064,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
                         opfsMaxCompressedBytes: effectiveCap,
                         memoryFallbackCapped: isMemoryBackend(),
                         linearMemoryBytes: getLinearMemoryBytes(),
+                        ringArena: isMemoryBackend() ? ringArenaStats() : null,
                         hasSharedArrayBuffer: false,
                         opfsSupported: backend.name === 'opfs-sync',
                     });
@@ -2787,6 +2805,64 @@ export function createVaultWorkerRuntime(overrides = {}) {
                     return wrapOk({ invalidated: removed });
                 }
 
+                case 'REWRITE_SRCDOC': {
+                    if (!initialized) throw makeRpcError('ERR_NOT_INITIALIZED', 'Worker not initialized');
+                    const input = payload && payload.htmlBytes !== undefined ? payload.htmlBytes : payload.html;
+                    if (input === undefined || input === null) {
+                        throw makeRpcError('ERR_INVALID_PAYLOAD', 'REWRITE_SRCDOC requires htmlBytes or html');
+                    }
+                    const u8 = toUint8Array(input);
+                    const res = rewriteSrcdoc(u8, payload);
+                    const transfers = [];
+                    const htmlAb = res.rewrittenHtmlBytes.buffer.slice(
+                        res.rewrittenHtmlBytes.byteOffset,
+                        res.rewrittenHtmlBytes.byteOffset + res.rewrittenHtmlBytes.byteLength
+                    );
+                    transfers.push(htmlAb);
+
+                    const styles = res.styles.map((s) => {
+                        const cssAb = s.cssBytes.buffer.slice(
+                            s.cssBytes.byteOffset,
+                            s.cssBytes.byteOffset + s.cssBytes.byteLength
+                        );
+                        transfers.push(cssAb);
+                        return { hash: s.hash, rawBytes: s.rawBytes, cssBytes: cssAb };
+                    });
+                    const dataUris = res.dataUris.map((d) => {
+                        const decAb = d.decodedBytes.buffer.slice(
+                            d.decodedBytes.byteOffset,
+                            d.decodedBytes.byteOffset + d.decodedBytes.byteLength
+                        );
+                        transfers.push(decAb);
+                        return {
+                            index: d.index,
+                            placeholder: d.placeholder,
+                            cacheKey: d.cacheKey,
+                            mimeType: d.mimeType,
+                            rawLen: d.rawLen,
+                            decodedBytes: decAb,
+                        };
+                    });
+
+                    return wrapOk(
+                        {
+                            bypassed: res.bypassed,
+                            rewrittenHtmlBytes: htmlAb,
+                            hasTailwindCdn: res.hasTailwindCdn,
+                            tailwindScriptSrc: res.tailwindScriptSrc,
+                            hasDynamicTailwindConfig: res.hasDynamicTailwindConfig,
+                            tailwindClassSignature: res.tailwindClassSignature,
+                            tailwindTokensText: res.tailwindTokensText,
+                            needsCanvasPatch: res.needsCanvasPatch,
+                            styleCount: res.styleCount,
+                            dataUriCount: res.dataUriCount,
+                            styles,
+                            dataUris,
+                        },
+                        transfers
+                    );
+                }
+
                 case 'GET_STATS': {
                     const ratio =
                         manifest.metrics.totalCompressedBytes > 0
@@ -2795,6 +2871,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
                     const effectiveCap = getEffectiveMaxCompressedBytes();
                     return wrapOk({
                         initialized,
+                        simd128Enabled: initialized ? isSimd128Enabled() : false,
                         storageBackend: backend ? backend.name : 'none',
                         zeroRomMode: isMemoryBackend(),
                         romBytesUsed: isMemoryBackend() ? 0 : manifest.metrics.totalCompressedBytes,
@@ -2806,6 +2883,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
                         opfsSupported: backend ? backend.name === 'opfs-sync' : false,
                         hasSharedArrayBuffer: false,
                         linearMemoryBytes: initialized ? getLinearMemoryBytes() : 0,
+                        ringArena: initialized && isMemoryBackend() ? ringArenaStats() : null,
                         blobsStored: Object.keys(manifest.blobs).length,
                         charEntries: Object.keys(manifest.chars).length,
                         chatEntries: Object.keys(manifest.chats).length,

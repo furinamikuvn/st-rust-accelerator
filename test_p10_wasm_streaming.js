@@ -99,8 +99,8 @@ async function runTests() {
     assert.strictEqual(initOk, true, 'bridge.initWasm() must return true');
     assert.strictEqual(warnings.length, 0, `Expected zero Node warnings, got: ${warnings.join('; ')}`);
 
-    assert.strictEqual(bridge.getWasmCoreVersion(), '3.0.0-p10-wasm');
-    assert.strictEqual(nodeWasm.get_wasm_core_version(), '3.0.0-p10-wasm');
+    assert.strictEqual(bridge.getWasmCoreVersion(), '4.0.0-p17-simd');
+    assert.strictEqual(nodeWasm.get_wasm_core_version(), '4.0.0-p17-simd');
 
     const SCRUB_MODE_CHAR_LIST = 1;
     const SCRUB_MODE_CHAT_LOAD = 2;

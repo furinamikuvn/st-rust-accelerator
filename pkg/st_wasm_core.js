@@ -1,42 +1,6 @@
 /* @ts-self-types="./st_wasm_core.d.ts" */
 
 /**
- * Xây dựng cây Automaton Aho-Corasick từ chuỗi JSON Worldbook (hoặc Character Book).
- * @param {string} worldbook_json
- * @returns {number}
- */
-export function build_worldbook_matcher(worldbook_json) {
-    try {
-        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        const ptr0 = passStringToWasm0(worldbook_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
-        const len0 = WASM_VECTOR_LEN;
-        wasm.build_worldbook_matcher(retptr, ptr0, len0);
-        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-        if (r2) {
-            throw takeObject(r1);
-        }
-        return r0 >>> 0;
-    } finally {
-        wasm.__wbindgen_add_to_stack_pointer(16);
-    }
-}
-
-/**
- * Đếm số token ước lượng của văn bản bằng bộ phân tích byte UTF-8 siêu tốc.
- * Tốc độ: > 10.000.000 tokens/giây trong WASM.
- * @param {string} text
- * @returns {number}
- */
-export function count_tokens(text) {
-    const ptr0 = passStringToWasm0(text, wasm.__wbindgen_export, wasm.__wbindgen_export2);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.count_tokens(ptr0, len0);
-    return ret >>> 0;
-}
-
-/**
  * @returns {any}
  */
 export function get_g0_constants() {
@@ -91,26 +55,6 @@ export function get_wasm_core_version() {
 export function get_wasm_memory() {
     const ret = wasm.get_wasm_memory();
     return takeObject(ret);
-}
-
-/**
- * Lấy thông tin thống kê của bộ quét Worldbook.
- * @returns {any}
- */
-export function get_worldbook_matcher_stats() {
-    try {
-        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        wasm.get_worldbook_matcher_stats(retptr);
-        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-        if (r2) {
-            throw takeObject(r1);
-        }
-        return takeObject(r0);
-    } finally {
-        wasm.__wbindgen_add_to_stack_pointer(16);
-    }
 }
 
 /**
@@ -243,21 +187,251 @@ export function hash_xxh64_hex(data) {
 }
 
 /**
- * Quét một lượt duy nhất toàn bộ văn bản chat (O(N + M)).
- * @param {string} haystack
- * @returns {Uint32Array}
+ * @param {Uint8Array} html
+ * @param {number} min_style_bytes
+ * @param {number} min_data_uri_bytes
+ * @param {number} flags
+ * @returns {any}
  */
-export function scan_worldbook_text(haystack) {
+export function rewrite_srcdoc_bytes(html, min_style_bytes, min_data_uri_bytes, flags) {
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        const ptr0 = passStringToWasm0(haystack, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const ptr0 = passArray8ToWasm0(html, wasm.__wbindgen_export);
         const len0 = WASM_VECTOR_LEN;
-        wasm.scan_worldbook_text(retptr, ptr0, len0);
+        wasm.rewrite_srcdoc_bytes(retptr, ptr0, len0, min_style_bytes, min_data_uri_bytes, flags);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-        var v2 = getArrayU32FromWasm0(r0, r1).slice();
-        wasm.__wbindgen_export3(r0, r1 * 4, 4);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return takeObject(r0);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * @param {number} in_len
+ * @param {number} min_style_bytes
+ * @param {number} min_data_uri_bytes
+ * @param {number} flags
+ * @returns {any}
+ */
+export function rewrite_srcdoc_in_buf(in_len, min_style_bytes, min_data_uri_bytes, flags) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.rewrite_srcdoc_in_buf(retptr, in_len, min_style_bytes, min_data_uri_bytes, flags);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return takeObject(r0);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+export function ring_arena_clear() {
+    wasm.ring_arena_clear();
+}
+
+/**
+ * @param {string} hash64_hex
+ * @returns {number}
+ */
+export function ring_arena_evict_hash(hash64_hex) {
+    const ptr0 = passStringToWasm0(hash64_hex, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.ring_arena_evict_hash(ptr0, len0);
+    return ret >>> 0;
+}
+
+/**
+ * @param {string} hash64_hex
+ * @returns {Uint8Array | undefined}
+ */
+export function ring_arena_get(hash64_hex) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(hash64_hex, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.ring_arena_get(retptr, ptr0, len0);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        if (r3) {
+            throw takeObject(r2);
+        }
+        let v2;
+        if (r0 !== 0) {
+            v2 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export3(r0, r1 * 1, 1);
+        }
         return v2;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * @param {string} hash64_hex
+ * @returns {Uint8Array | undefined}
+ */
+export function ring_arena_get_stored(hash64_hex) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(hash64_hex, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.ring_arena_get_stored(retptr, ptr0, len0);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        let v2;
+        if (r0 !== 0) {
+            v2 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export3(r0, r1 * 1, 1);
+        }
+        return v2;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * @param {string} hash64_hex
+ * @returns {number}
+ */
+export function ring_arena_get_to_out_buf(hash64_hex) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(hash64_hex, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.ring_arena_get_to_out_buf(retptr, ptr0, len0);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return r0;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * @param {number} cap_bytes
+ * @returns {any}
+ */
+export function ring_arena_init(cap_bytes) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.ring_arena_init(retptr, cap_bytes);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return takeObject(r0);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * @param {string} hash64_hex
+ * @param {number} flags
+ * @param {Uint8Array} data
+ * @returns {any}
+ */
+export function ring_arena_put(hash64_hex, flags, data) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(hash64_hex, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(data, wasm.__wbindgen_export);
+        const len1 = WASM_VECTOR_LEN;
+        wasm.ring_arena_put(retptr, ptr0, len0, flags, ptr1, len1);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return takeObject(r0);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * @param {string} hash64_hex
+ * @param {number} flags
+ * @param {number} in_len
+ * @returns {any}
+ */
+export function ring_arena_put_in_buf(hash64_hex, flags, in_len) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(hash64_hex, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.ring_arena_put_in_buf(retptr, ptr0, len0, flags, in_len);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return takeObject(r0);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * @param {string} hash64_hex
+ * @param {number} flags
+ * @param {Uint8Array} data
+ * @returns {any}
+ */
+export function ring_arena_put_stored(hash64_hex, flags, data) {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        const ptr0 = passStringToWasm0(hash64_hex, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(data, wasm.__wbindgen_export);
+        const len1 = WASM_VECTOR_LEN;
+        wasm.ring_arena_put_stored(retptr, ptr0, len0, flags, ptr1, len1);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return takeObject(r0);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * @returns {any}
+ */
+export function ring_arena_stats() {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.ring_arena_stats(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        if (r2) {
+            throw takeObject(r1);
+        }
+        return takeObject(r0);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
     }
@@ -457,173 +631,6 @@ export function stv3_inspect_header(blob) {
 }
 
 /**
- * Tính toán ngân sách token và cắt tỉa tin nhắn vượt quá max_context.
- * Quét ngược từ tin nhắn mới nhất về tin cũ nhất.
- * Thời gian thực thi: < 1.0 ms cho ngữ cảnh 32k tokens!
- * @param {string} messages_json
- * @param {number} max_tokens
- * @param {number} reserve_tokens
- * @param {boolean} always_keep_first
- * @returns {any}
- */
-export function trim_context_budget(messages_json, max_tokens, reserve_tokens, always_keep_first) {
-    try {
-        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        const ptr0 = passStringToWasm0(messages_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
-        const len0 = WASM_VECTOR_LEN;
-        wasm.trim_context_budget(retptr, ptr0, len0, max_tokens, reserve_tokens, always_keep_first);
-        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-        if (r2) {
-            throw takeObject(r1);
-        }
-        return takeObject(r0);
-    } finally {
-        wasm.__wbindgen_add_to_stack_pointer(16);
-    }
-}
-
-/**
- * Giải nén và nối chuỗi trực tiếp các tin nhắn trong bộ nhớ WASM thành mảng JSON UTF-8.
- * Không tạo hàng nghìn object JavaScript rác trung gian trên V8 Heap.
- * Trả về mảng bytes đại diện cho JSON Array: `[msg1, msg2, msg3, ...]`
- * @param {Uint32Array} indices
- * @returns {Uint8Array}
- */
-export function vault_assemble_context(indices) {
-    try {
-        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        const ptr0 = passArray32ToWasm0(indices, wasm.__wbindgen_export);
-        const len0 = WASM_VECTOR_LEN;
-        wasm.vault_assemble_context(retptr, ptr0, len0);
-        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-        if (r3) {
-            throw takeObject(r2);
-        }
-        var v2 = getArrayU8FromWasm0(r0, r1).slice();
-        wasm.__wbindgen_export3(r0, r1 * 1, 1);
-        return v2;
-    } finally {
-        wasm.__wbindgen_add_to_stack_pointer(16);
-    }
-}
-
-/**
- * Xóa sạch bộ nhớ của két sắt WASM.
- */
-export function vault_clear() {
-    wasm.vault_clear();
-}
-
-/**
- * Giải nén và lấy lại Line 0 metadata khi SillyTavern cần nạp hoặc lưu.
- * @returns {Uint8Array}
- */
-export function vault_get_line0() {
-    try {
-        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        wasm.vault_get_line0(retptr);
-        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-        if (r3) {
-            throw takeObject(r2);
-        }
-        var v1 = getArrayU8FromWasm0(r0, r1).slice();
-        wasm.__wbindgen_export3(r0, r1 * 1, 1);
-        return v1;
-    } finally {
-        wasm.__wbindgen_add_to_stack_pointer(16);
-    }
-}
-
-/**
- * Giải nén và lấy về một tin nhắn cụ thể theo index.
- * @param {number} index
- * @returns {Uint8Array}
- */
-export function vault_get_message(index) {
-    try {
-        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        wasm.vault_get_message(retptr, index);
-        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
-        if (r3) {
-            throw takeObject(r2);
-        }
-        var v1 = getArrayU8FromWasm0(r0, r1).slice();
-        wasm.__wbindgen_export3(r0, r1 * 1, 1);
-        return v1;
-    } finally {
-        wasm.__wbindgen_add_to_stack_pointer(16);
-    }
-}
-
-/**
- * Lấy số liệu thống kê RAM tiết kiệm được bởi két sắt WASM.
- * @returns {any}
- */
-export function vault_get_stats() {
-    try {
-        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        wasm.vault_get_stats(retptr);
-        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
-        if (r2) {
-            throw takeObject(r1);
-        }
-        return takeObject(r0);
-    } finally {
-        wasm.__wbindgen_add_to_stack_pointer(16);
-    }
-}
-
-/**
- * Kiểm tra tin nhắn có tồn tại trong vault không.
- * @param {number} index
- * @returns {boolean}
- */
-export function vault_has_message(index) {
-    const ret = wasm.vault_has_message(index);
-    return ret !== 0;
-}
-
-/**
- * Nén và lưu Line 0 (chat_metadata khổng lồ ~34.8MB) vào két sắt WASM.
- * Giảm dung lượng chiếm dụng trên V8 Heap từ ~165MB xuống còn ~8.8MB trong WASM Memory.
- * @param {Uint8Array} line0_bytes
- * @returns {number}
- */
-export function vault_store_line0(line0_bytes) {
-    const ptr0 = passArray8ToWasm0(line0_bytes, wasm.__wbindgen_export);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.vault_store_line0(ptr0, len0);
-    return ret >>> 0;
-}
-
-/**
- * Nén và lưu trữ một tin nhắn chat vào két sắt WASM.
- * Trả về kích thước khối nén (bytes).
- * @param {number} index
- * @param {Uint8Array} message_bytes
- * @returns {number}
- */
-export function vault_store_message(index, message_bytes) {
-    const ptr0 = passArray8ToWasm0(message_bytes, wasm.__wbindgen_export);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.vault_store_message(index, ptr0, len0);
-    return ret >>> 0;
-}
-
-/**
  * @returns {number}
  */
 export function wasm_blob_cap() {
@@ -726,6 +733,22 @@ export function wasm_out_cap() {
 export function wasm_out_ptr() {
     const ret = wasm.wasm_out_ptr();
     return ret >>> 0;
+}
+
+/**
+ * @returns {number}
+ */
+export function wasm_rewriter_aux_ptr() {
+    const ret = wasm.wasm_rewriter_aux_ptr();
+    return ret >>> 0;
+}
+
+/**
+ * @returns {boolean}
+ */
+export function wasm_simd128_enabled() {
+    const ret = wasm.wasm_simd128_enabled();
+    return ret !== 0;
 }
 
 /**
@@ -899,11 +922,6 @@ function dropObject(idx) {
     heap_next = idx;
 }
 
-function getArrayU32FromWasm0(ptr, len) {
-    ptr = ptr >>> 0;
-    return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
-}
-
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
@@ -921,14 +939,6 @@ function getStringFromWasm0(ptr, len) {
     return decodeText(ptr >>> 0, len);
 }
 
-let cachedUint32ArrayMemory0 = null;
-function getUint32ArrayMemory0() {
-    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
-        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
-    }
-    return cachedUint32ArrayMemory0;
-}
-
 let cachedUint8ArrayMemory0 = null;
 function getUint8ArrayMemory0() {
     if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) {
@@ -943,13 +953,6 @@ let heap = new Array(1024).fill(undefined);
 heap.push(undefined, null, true, false);
 
 let heap_next = heap.length;
-
-function passArray32ToWasm0(arg, malloc) {
-    const ptr = malloc(arg.length * 4, 4) >>> 0;
-    getUint32ArrayMemory0().set(arg, ptr / 4);
-    WASM_VECTOR_LEN = arg.length;
-    return ptr;
-}
 
 function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
@@ -1036,7 +1039,6 @@ function __wbg_finalize_init(instance, module) {
     wasm = instance.exports;
     wasmModule = module;
     cachedDataViewMemory0 = null;
-    cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     return wasm;
 }

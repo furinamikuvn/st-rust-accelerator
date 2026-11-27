@@ -1,16 +1,13 @@
-//! ST-Rust-Accelerator WebAssembly Core (`3.0.0-p10-wasm`)
-//! Fixed-memory (`<= 8 MiB`) Streaming Engine (P10) + frozen V2 compatibility modules (`test_p2..test_p9`).
+//! ST-Rust-Accelerator WebAssembly Core (`4.0.0-p17-simd`)
+//! Fixed-memory Streaming JSON Scrubber, In-Memory LZ4 Ring Arena (`<= 32 MiB`),
+//! and Single-Pass `simd128` HTML/CSS/Base64 Rewriter.
 
 pub mod arena;
 pub mod constants;
+pub mod in_ram_vault;
+pub mod simd_html_rewriter;
 pub mod streaming_scrubber;
 pub mod stv3_codec;
-
-// Legacy V2 compatibility modules retained solely for test_p2..test_p9 non-regression.
-// P10+ hot paths exclusively use `arena`, `streaming_scrubber`, and `stv3_codec`.
-pub mod aho_worldbook_scanner;
-pub mod lz4_chat_vault;
-pub mod simd_tokenizer;
 
 use wasm_bindgen::prelude::*;
 

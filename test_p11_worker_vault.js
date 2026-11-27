@@ -376,7 +376,10 @@ async function runTests() {
     {
         const opfsRoot = createMockOpfsRoot();
         const runtime = createVaultWorkerRuntime({ opfsRootOverride: opfsRoot });
-        const client = new VaultClient({ workerFactory: () => createMockWorkerBridge(runtime) });
+        const client = new VaultClient({
+            workerFactory: () => createMockWorkerBridge(runtime),
+            storagePreference: 'auto',
+        });
         await client.ensureReady();
 
         let serverGetCalls = 0;
@@ -473,7 +476,10 @@ async function runTests() {
     {
         const opfsRoot = createMockOpfsRoot();
         const runtime = createVaultWorkerRuntime({ opfsRootOverride: opfsRoot });
-        const client = new VaultClient({ workerFactory: () => createMockWorkerBridge(runtime) });
+        const client = new VaultClient({
+            workerFactory: () => createMockWorkerBridge(runtime),
+            storagePreference: 'auto',
+        });
         await client.ensureReady();
 
         const guard = new RehydrationGuard({ vaultClient: client });
@@ -628,7 +634,10 @@ async function runTests() {
         // 4B: Concurrent streams (characters/all + chats/get simultaneously) -> Mutex prevents WASM state collision!
         const opfsRoot = createMockOpfsRoot();
         const runtime = createVaultWorkerRuntime({ opfsRootOverride: opfsRoot });
-        const client = new VaultClient({ workerFactory: () => createMockWorkerBridge(runtime) });
+        const client = new VaultClient({
+            workerFactory: () => createMockWorkerBridge(runtime),
+            storagePreference: 'auto',
+        });
         await client.ensureReady();
 
         const charsJson = JSON.stringify([
@@ -659,7 +668,10 @@ async function runTests() {
     {
         const opfsRoot = createMockOpfsRoot();
         const runtime = createVaultWorkerRuntime({ opfsRootOverride: opfsRoot });
-        const client = new VaultClient({ workerFactory: () => createMockWorkerBridge(runtime) });
+        const client = new VaultClient({
+            workerFactory: () => createMockWorkerBridge(runtime),
+            storagePreference: 'auto',
+        });
         const guard = new RehydrationGuard({ vaultClient: client });
         assert.strictEqual(await client.ensureReady(), true);
 
@@ -816,7 +828,10 @@ async function runTests() {
         // 7A: PNG Subtree Dedup + fallback when json_data absent + Manifest Dirty-Check
         const opfsRoot = createMockOpfsRoot();
         const runtime = createVaultWorkerRuntime({ opfsRootOverride: opfsRoot });
-        const client = new VaultClient({ workerFactory: () => createMockWorkerBridge(runtime) });
+        const client = new VaultClient({
+            workerFactory: () => createMockWorkerBridge(runtime),
+            storagePreference: 'auto',
+        });
         assert.strictEqual(await client.ensureReady(), true);
 
         const loreA = { name: 'LoreA', entries: Array.from({ length: 12 }, (_, i) => ({ keys: [`k${i}`], content: 'A'.repeat(120) })) };

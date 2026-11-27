@@ -1,10 +1,18 @@
-//! Gate G0 frozen protocol constants shared across P10 Rust WASM engine and JS Worker runtime.
+//! Gate G0/G1 frozen protocol constants shared across v4 Rust WASM engine and JS Worker runtime.
 
-pub const WASM_CORE_VERSION: &str = "3.0.0-p10-wasm";
+pub const WASM_CORE_VERSION: &str = "4.0.0-p17-simd";
 
 pub const G0_PROTOCOL_VERSION: u16 = 1;
 pub const OPFS_HEADER_MAGIC: u32 = 0x33565453; // ASCII "STV3" little-endian
 pub const OPFS_HEADER_SIZE: usize = 32;
+
+pub const WORKER_ARENA_MAX_BYTES: usize = 32 * 1024 * 1024; // 32 MiB In-Memory LZ4 Ring Arena cap
+pub const RING_ARENA_PAGE_BYTES: usize = 4096; // 4 KiB slab page
+pub const RING_ARENA_SUPERBLOCK_BYTES: usize = 256 * 1024; // 256 KiB lazy super-block
+
+pub const REWRITE_FLAG_HOIST_STYLES: u32 = 1 << 0;
+pub const REWRITE_FLAG_HOIST_DATA_URIS: u32 = 1 << 1;
+pub const REWRITE_FLAG_HOIST_TAILWIND: u32 = 1 << 2;
 
 pub const STRIPPED_SENTINEL: &str = "__ST_RUST_STRIPPED__";
 pub const VAULT_REF_KEY: &str = "__st_rust_vault_ref";

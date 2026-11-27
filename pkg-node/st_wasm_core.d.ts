@@ -1,17 +1,6 @@
 /* tslint:disable */
 /* eslint-disable */
 
-/**
- * Xây dựng cây Automaton Aho-Corasick từ chuỗi JSON Worldbook (hoặc Character Book).
- */
-export function build_worldbook_matcher(worldbook_json: string): number;
-
-/**
- * Đếm số token ước lượng của văn bản bằng bộ phân tích byte UTF-8 siêu tốc.
- * Tốc độ: > 10.000.000 tokens/giây trong WASM.
- */
-export function count_tokens(text: string): number;
-
 export function get_g0_constants(): any;
 
 /**
@@ -25,11 +14,6 @@ export function get_wasm_core_version(): string;
  * Exposes the WASM module's linear `WebAssembly.Memory` for zero-copy `Uint8Array` views in JS/Workers.
  */
 export function get_wasm_memory(): any;
-
-/**
- * Lấy thông tin thống kê của bộ quét Worldbook.
- */
-export function get_worldbook_matcher_stats(): any;
 
 export function hash_blake3_64(data: Uint8Array): bigint;
 
@@ -47,10 +31,29 @@ export function hash_xxh64(data: Uint8Array): bigint;
 
 export function hash_xxh64_hex(data: Uint8Array): string;
 
-/**
- * Quét một lượt duy nhất toàn bộ văn bản chat (O(N + M)).
- */
-export function scan_worldbook_text(haystack: string): Uint32Array;
+export function rewrite_srcdoc_bytes(html: Uint8Array, min_style_bytes: number, min_data_uri_bytes: number, flags: number): any;
+
+export function rewrite_srcdoc_in_buf(in_len: number, min_style_bytes: number, min_data_uri_bytes: number, flags: number): any;
+
+export function ring_arena_clear(): void;
+
+export function ring_arena_evict_hash(hash64_hex: string): number;
+
+export function ring_arena_get(hash64_hex: string): Uint8Array | undefined;
+
+export function ring_arena_get_stored(hash64_hex: string): Uint8Array | undefined;
+
+export function ring_arena_get_to_out_buf(hash64_hex: string): number;
+
+export function ring_arena_init(cap_bytes: number): any;
+
+export function ring_arena_put(hash64_hex: string, flags: number, data: Uint8Array): any;
+
+export function ring_arena_put_in_buf(hash64_hex: string, flags: number, in_len: number): any;
+
+export function ring_arena_put_stored(hash64_hex: string, flags: number, data: Uint8Array): any;
+
+export function ring_arena_stats(): any;
 
 export function stream_begin(mode: number, scrub_flags: number, cold_threshold_bytes: number, keep_last_messages: number, expected_total_messages: number): void;
 
@@ -76,57 +79,6 @@ export function stv3_encode_in_buf(in_len: number, flags: number, codec_pref: nu
 
 export function stv3_inspect_header(blob: Uint8Array): any;
 
-/**
- * Tính toán ngân sách token và cắt tỉa tin nhắn vượt quá max_context.
- * Quét ngược từ tin nhắn mới nhất về tin cũ nhất.
- * Thời gian thực thi: < 1.0 ms cho ngữ cảnh 32k tokens!
- */
-export function trim_context_budget(messages_json: string, max_tokens: number, reserve_tokens: number, always_keep_first: boolean): any;
-
-/**
- * Giải nén và nối chuỗi trực tiếp các tin nhắn trong bộ nhớ WASM thành mảng JSON UTF-8.
- * Không tạo hàng nghìn object JavaScript rác trung gian trên V8 Heap.
- * Trả về mảng bytes đại diện cho JSON Array: `[msg1, msg2, msg3, ...]`
- */
-export function vault_assemble_context(indices: Uint32Array): Uint8Array;
-
-/**
- * Xóa sạch bộ nhớ của két sắt WASM.
- */
-export function vault_clear(): void;
-
-/**
- * Giải nén và lấy lại Line 0 metadata khi SillyTavern cần nạp hoặc lưu.
- */
-export function vault_get_line0(): Uint8Array;
-
-/**
- * Giải nén và lấy về một tin nhắn cụ thể theo index.
- */
-export function vault_get_message(index: number): Uint8Array;
-
-/**
- * Lấy số liệu thống kê RAM tiết kiệm được bởi két sắt WASM.
- */
-export function vault_get_stats(): any;
-
-/**
- * Kiểm tra tin nhắn có tồn tại trong vault không.
- */
-export function vault_has_message(index: number): boolean;
-
-/**
- * Nén và lưu Line 0 (chat_metadata khổng lồ ~34.8MB) vào két sắt WASM.
- * Giảm dung lượng chiếm dụng trên V8 Heap từ ~165MB xuống còn ~8.8MB trong WASM Memory.
- */
-export function vault_store_line0(line0_bytes: Uint8Array): number;
-
-/**
- * Nén và lưu trữ một tin nhắn chat vào két sắt WASM.
- * Trả về kích thước khối nén (bytes).
- */
-export function vault_store_message(index: number, message_bytes: Uint8Array): number;
-
 export function wasm_blob_cap(): number;
 
 export function wasm_blob_ptr(): number;
@@ -144,6 +96,10 @@ export function wasm_max_linear_bytes(): number;
 export function wasm_out_cap(): number;
 
 export function wasm_out_ptr(): number;
+
+export function wasm_rewriter_aux_ptr(): number;
+
+export function wasm_simd128_enabled(): boolean;
 
 export function wasm_zstd_compress_in_buf(in_len: number, level: number): number;
 
