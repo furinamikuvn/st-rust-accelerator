@@ -10,7 +10,6 @@
  * Provides an interactive UI Settings Drawer for real-time telemetry and A/B controls.
  */
 
-import { initWasm, isWasmReady, storeLine0InVault, getLine0FromVault, storeMessageInVault, getMessageFromVault, assembleContextFromVault, countTokens, trimContextBudget, hashXxh64Hex } from './wasm-bridge.js';
 import { WorldbookFastScanner, worldbookFastScanner, buildWorldbookMatcher, scanWorldbookFast } from './worldbook-fast-scanner.js';
 import { TokenCacheGuard, tokenCacheGuard } from './token-cache-guard.js';
 import { VirtualScroller } from './dom-virtual-scroller.js';
@@ -22,6 +21,68 @@ import { IframeAssetHoister } from './iframe-asset-hoister.js';
 import { IframePoolManager, clampPoolSlots } from './iframe-pool-manager.js';
 import { RehydrationGuard, extractVaultRefHex } from './rehydration-guard.js';
 import { VaultClient } from './vault-client.js';
+
+/**
+ * Lightweight pure-JS 64-bit FNV-1a hash helper (zero Main-Thread WASM dependency).
+ *
+ * @param {string} str
+ * @returns {string} 16-char hex digest
+ */
+function fastHash64Hex(str) {
+    const s = String(str || '');
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < s.length; i++) {
+        const ch = s.charCodeAt(i);
+        h1 ^= ch & 0xff;
+        h1 = Math.imul(h1, 0x01000193) >>> 0;
+        h2 ^= (ch >>> 8) ^ (ch & 0xff);
+        h2 = Math.imul(h2, 0x01000193) >>> 0;
+    }
+    return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
+function estimateTokensFallback(text) {
+    return Math.ceil(String(text || '').length / 3.5);
+}
+
+function trimContextFallback(messages, maxTokens, reserveTokens = 0, keepFirst = true) {
+    const list = Array.isArray(messages) ? messages : [];
+    const budget = Math.max(0, Number(maxTokens || 0) - Number(reserveTokens || 0));
+    if (list.length === 0) {
+        return { kept_indices: [], total_kept_tokens: 0, dropped_count: 0 };
+    }
+    if (budget <= 0) {
+        return { kept_indices: list.map((_, i) => i), total_kept_tokens: 0, dropped_count: 0 };
+    }
+    const kept = [];
+    let used = 0;
+    if (keepFirst && list.length > 0) {
+        const t0 = estimateTokensFallback(list[0] && (list[0].mes || JSON.stringify(list[0])));
+        if (t0 <= budget) {
+            kept.push(0);
+            used += t0;
+        }
+    }
+    const startLimit = keepFirst ? 1 : 0;
+    const tail = [];
+    for (let i = list.length - 1; i >= startLimit; i--) {
+        const t = estimateTokensFallback(list[i] && (list[i].mes || JSON.stringify(list[i])));
+        if (used + t <= budget) {
+            tail.push(i);
+            used += t;
+        } else {
+            break;
+        }
+    }
+    tail.reverse();
+    const keptIndices = [...kept, ...tail];
+    return {
+        kept_indices: keptIndices,
+        total_kept_tokens: used,
+        dropped_count: Math.max(0, list.length - keptIndices.length),
+    };
+}
 
 function debugLog(message, ...args) {
     if (typeof window !== 'undefined' && window.__ST_RUST_DEBUG) {
@@ -42,12 +103,14 @@ let compositorGuardInstance = null;
 let canvasThrottlerInstance = null;
 let iframePoolInstance = null;
 
-const vaultClient = new VaultClient();
+const vaultClient = new VaultClient({
+    storagePreference: 'memory',
+    codecPreference: 'lz4',
+    arenaMaxBytes: 32 * 1024 * 1024,
+});
 
 const rehydrationGuard = new RehydrationGuard({
     getOriginalFetch: () => originalFetch,
-    getLine0FromVault,
-    getMessageFromVault,
     vaultClient,
 });
 
@@ -75,7 +138,7 @@ function loadSavedCodecPreference() {
             if (v === 'lz4' || v === 'zstd') return v;
         }
     } catch (_) {}
-    return 'zstd';
+    return 'lz4';
 }
 
 function saveCodecPreference(pref) {
@@ -550,17 +613,6 @@ async function processLoadedChatResponse(response, chatKey, { allowPrune = true 
             totalInterceptedChats++;
             saveTelemetryStorage();
 
-            if (isWasmReady()) {
-                if (chatArray[0]) {
-                    storeLine0InVault(JSON.stringify(chatArray[0]));
-                }
-                for (let i = 1; i < chatArray.length; i++) {
-                    if (chatArray[i]) {
-                        storeMessageInVault(i, chatArray[i]);
-                    }
-                }
-            }
-
             let hasProxied = false;
             for (let i = 0; i < chatArray.length; i++) {
                 const msg = chatArray[i];
@@ -571,7 +623,7 @@ async function processLoadedChatResponse(response, chatKey, { allowPrune = true 
             }
 
             rehydrationGuard.captureChat(chatKey, chatArray, {
-                snapshotLine0: !isWasmReady(),
+                snapshotLine0: true,
                 hasProxiedVariables: hasProxied,
             });
 
@@ -1045,15 +1097,17 @@ function updateTelemetryUI() {
     if (elCards) elCards.textContent = `${totalInterceptedCards} cards / ${totalInterceptedChats} chats`;
     if (elWasm) {
         const linearMiB = ((vStats.linearMemoryBytes || 0) / (1024 * 1024)).toFixed(2);
-        elWasm.textContent = isWasmReady() || vStats.ready
-            ? `Sẵn sàng (v3.0, ${linearMiB} MiB)`
-            : 'Đang nạp';
+        elWasm.textContent = vStats.ready
+            ? `Worker WASM (${linearMiB} MiB, 1 instance)`
+            : (vStats.degraded ? 'Fallback JS' : 'Đang nạp');
     }
 
     if (elVault) {
         const backendName = vStats.storageBackend || (vStats.degraded ? 'degraded' : 'initializing');
-        const capTag = (backendName === 'memory' || vStats.memoryFallbackCapped) ? ' [cap 48 MiB]' : '';
-        const codecLabel = String(vStats.codecPreference || vaultClient.codecPreference || 'zstd').toUpperCase();
+        const capMiB = Math.round((vStats.arenaMaxBytes || vStats.opfsMaxCompressedBytes || 32 * 1024 * 1024) / (1024 * 1024));
+        const isZeroRom = backendName === 'memory' || vStats.zeroRomMode;
+        const capTag = isZeroRom ? ` [cap ${capMiB} MiB, 0 B ROM]` : '';
+        const codecLabel = String(vStats.codecPreference || vaultClient.codecPreference || 'lz4').toUpperCase();
         const rawMb = ((vStats.totalRawBytes || 0) / (1024 * 1024)).toFixed(2);
         const compMb = ((vStats.totalCompressedBytes || 0) / (1024 * 1024)).toFixed(2);
         const blobs = vStats.blobsStored || 0;
@@ -1225,13 +1279,7 @@ function installPointerPrehydrate() {
 function protectActiveChatTail() {
     const activeChat = getActiveChatArray();
     if (!Array.isArray(activeChat) || activeChat.length === 0) return;
-    if (isWasmReady()) {
-        ProxyVariableGuard.deduplicateAndProtectMessages(activeChat, hashXxh64Hex);
-    } else {
-        for (let i = 0; i < activeChat.length; i++) {
-            if (activeChat[i]) ProxyVariableGuard.protectMessage(activeChat[i]);
-        }
-    }
+    ProxyVariableGuard.deduplicateAndProtectMessages(activeChat, fastHash64Hex);
 }
 
 async function warmActiveChatColdReads() {
@@ -1608,10 +1656,10 @@ async function initExtension() {
         tokenCacheGuard.installJQueryHook();
         loadTelemetryStorage();
 
-        await Promise.all([
-            initWasm(),
-            vaultClient.isSupported() ? vaultClient.start() : Promise.resolve(false),
-        ]);
+        // Single WASM instance lives inside the Dedicated Worker only (zero duplicate Main-Thread WASM).
+        if (vaultClient.isSupported()) {
+            await vaultClient.start();
+        }
 
         installEventSourceHooks();
 
@@ -1674,7 +1722,7 @@ async function initExtension() {
 
         if (typeof window !== 'undefined') {
             window.__ST_RUST_ACCELERATOR = {
-                isReady: isWasmReady,
+                isReady: () => vaultClient.isReady(),
                 scroller: scrollerInstance,
                 lazyMounter: lazyMounterInstance,
                 assetHoister: assetHoisterInstance,
@@ -1694,8 +1742,8 @@ async function initExtension() {
                 installEventSourceHooks,
                 buildMatcher: buildWorldbookMatcher,
                 scanWorldbook: scanWorldbookFast,
-                countTokens: countTokens,
-                trimContext: trimContextBudget,
+                countTokens: estimateTokensFallback,
+                trimContext: trimContextFallback,
                 pruneRAM: pruneCharactersInMemory,
                 loadStorage: loadTelemetryStorage,
                 saveStorage: saveTelemetryStorage,
@@ -1741,7 +1789,8 @@ async function initExtension() {
                 },
                 checkServer: checkServerStatus,
                 getStats: () => ({
-                    wasmReady: isWasmReady(),
+                    wasmReady: vaultClient.isReady(),
+                    mainThreadWasmLoaded: false,
                     isScrollerEnabled,
                     isInterceptorEnabled,
                     isLazyMounterEnabled,

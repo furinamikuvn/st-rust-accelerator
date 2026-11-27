@@ -1,6 +1,6 @@
 # PROGRESS — ST-RUST-ACCELERATOR (Nhánh `v4-zero-tradeoff`)
 
-## Phase Hiện Tại: **P16 — Cổng G0: Khóa Hợp Đồng v4, Tắt Mặc Định ROM/OPFS & Tinh Gọn Main-Thread WASM** *(⚪ Sẵn sàng khởi chạy)*
+## Phase Hiện Tại: **P17 — Rust WASM `simd128` Core, In-Memory LZ4 Ring Arena & HTML Rewriter** *(⚪ Chờ lệnh Sensei)*
 
 ---
 
@@ -17,7 +17,7 @@
 
 | Phase | Tên Nghiệp Vụ | Cổng | Trạng Thái | Commit Hash | Chỉ Tiêu Nghiệm Thu Bắt Buộc |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **P16** | **Khóa Hợp Đồng v4, Tắt Mặc Định ROM/OPFS & Tinh Gọn Main-Thread WASM** | `G0` | ⚪ Chờ chạy | `-` | Đóng băng `docs/G0_V4_CONTRACT.md`; `ROM OPFS/IDB = 0 B` mặc định; xóa `initWasm()` trùng trên Main Thread (`-7 MiB`); hạ `characterCache` xuống `<= 8 MiB`; giữ 100% Fail-Closed SHA-256 (`test_p9`, `test_p11`, `test_p15` PASS). |
+| **P16** | **Khóa Hợp Đồng v4, Tắt Mặc Định ROM/OPFS & Tinh Gọn Main-Thread WASM** | `G0` | 🟢 Hoàn tất | `P16` | Đóng băng `docs/G0_V4_CONTRACT.md`; `ROM OPFS/IDB = 0 B` mặc định (`storagePreference='memory'`, `lz4`, `32 MiB` Ring Arena); gỡ `initWasm()` khỏi `index.js` (`0` WASM Main Thread); hạ `characterCache` xuống `<= 8 MiB`; giữ 100% Fail-Closed SHA-256 (`test_p16` 6/6, `test_p9` 8/8, `test_p10` 5/5, `test_p11` 7/7, `test_p12` 5/5, `test_p13` 4/4, `test_p14` 6/6, `test_p15` 6/6, `test_p8` 6/6 PASS). |
 | **P17** | **Rust WASM `simd128` Core, In-Memory LZ4 Ring Arena & HTML Rewriter** | `G1-A` | ⚪ Chờ duyệt | `-` | Bật `+simd128`, gỡ dead-code V2 (`aho_worldbook`, `simd_tokenizer`, `lz4_chat_vault`) & Zstd đường nóng; cài `in_ram_vault.rs` (`<= 32 MiB` phẳng) & `simd_html_rewriter.rs` (`>= 3x` nhanh hơn JS RegExp, 100% parity); `cargo test` + `test_p17_wasm_simd.js` PASS. |
 | **P18** | **Dual-Gear Auto-Detect & Read-Only Rust Native (`rayon` + `mmap`)** | `-` | ⚪ Chờ duyệt | `-` | Nâng cấp `st-server-addon` (`characters-all-fast` chuẩn `toShallow` + `chat-tail-fast` Read-Only, `0` ghi đè file); nối Dual-Gear auto-detect ở `index.js`; **Chrome CDP Live ST**: Boot Gear 2 nhanh hơn Baseline (`Delta < 0%`), `Boot JSHeap -80%+`, Gear 1 fallback PASS. |
 | **P19** | **Phục Hồi 120Hz FPS: `UnifiedChatObserver`, `ResizeObserver` Scroller & Iframe-Only `rAF`** | `-` | ⚪ Chờ duyệt | `-` | Xóa `IframeLazyMounter`; hợp nhất 1 `UnifiedChatObserver` (bỏ qua text stream); gỡ bọc `window.rAF` trang chính khỏi `CanvasThrottler`; nâng cấp `VirtualScroller` dùng `ResizeObserver` + Scroll Anchoring; gỡ `ProxyVariableGuard` hot path; **Chrome CDP** verify `0` throttle `window.rAF` & scroll mượt không reflow. |
@@ -27,18 +27,18 @@
 
 ---
 
-## Việc Cần Làm Ở Phase Hiện Tại (`P16` — Cổng `G0`)
-- [ ] Soạn và đóng băng `docs/G0_V4_CONTRACT.md` (Worker LZ4 Ring Arena ABI `<= 32 MiB`, Read-Only Server Plugin endpoints `/characters-all-fast` & `/chat-tail-fast`, `UnifiedChatObserver` event contract, `DoubleBufferedAutoWake` state transitions).
-- [ ] Cập nhật `vault-client.js`, `vault-worker.js`, `index.js` chuyển chế độ mặc định sang `storagePreference = 'memory'` + In-Memory LZ4 Ring Arena (`0 B` OPFS/IDB ROM mặc định).
-- [ ] Loại bỏ lời gọi `initWasm()` trùng lặp trên Main Thread tại `index.js`, chuyển `protectActiveChatTail` sang không phụ thuộc bản WASM thứ hai trên Main Thread.
-- [ ] Thu gọn trần `RehydrationGuard.characterCache` từ `64 MiB` xuống `<= 8 MiB` và giữ nguyên 100% bảo vệ Fail-Closed cho `/api/characters/edit`, `#character_json_data`, `/api/chats/save`.
-- [ ] Chạy kiểm chứng toàn bộ bộ test nền (`test_p9_safety_and_g0.js`, `test_p11_worker_vault.js`, `test_p15_redteam_e2e.js`) xác nhận PASS 100% và `0 B` ghi đĩa OPFS/IDB mặc định.
+## Việc Cần Làm Ở Phase `P16` (Cổng `G0`) — Đã Nghiệm Thu
+- [x] Soạn và đóng băng [docs/G0_V4_CONTRACT.md](./docs/G0_V4_CONTRACT.md) (Worker LZ4 Ring Arena ABI `<= 32 MiB`, Read-Only Server Plugin endpoints `/characters-all-fast` chuẩn `toShallow` & `/chat-tail-fast`, `UnifiedChatObserver` event contract, `DoubleBufferedAutoWake` state transitions).
+- [x] Cập nhật `vault-client.js`, `vault-worker.js`, `index.js` chuyển chế độ mặc định sang `storagePreference = 'memory'` + `codecPreference = 'lz4'` + In-Memory LZ4 Ring Arena (`<= 32 MiB`, `0 B` OPFS/IDB ROM mặc định, giữ opt-in compatibility).
+- [x] Loại bỏ lời gọi `initWasm()` trùng lặp trên Main Thread tại `index.js`, chuyển `protectActiveChatTail` sang `fastHash64Hex` thuần JS không phụ thuộc bản WASM thứ hai trên Main Thread.
+- [x] Thu gọn trần `RehydrationGuard.characterCache` từ `64 MiB` xuống `<= 8 MiB` (kể cả qua `applyMergeAttributes`) và giữ nguyên 100% bảo vệ Fail-Closed SHA-256 cho `/api/characters/edit`, `#character_json_data`, `/api/chats/save`.
+- [x] Viết `test_p16_g0_zero_rom.js` (6/6 PASS) và chạy kiểm chứng hồi quy toàn bộ Node suite (`test_p9`..`test_p15`, `test_p8`) đạt PASS 100%, `D:\ST\SillyTavern` sạch nguyên vẹn.
 
 ---
 
 ## Nhật Ký Handoff Giữa Các Phiên (5 Dòng Tiêu Chuẩn)
-- **Phiên gần nhất hoàn tất**: Khởi tạo Project Scaffold v4 (`skill_project_scaffold` — Tier 3 Full Harness) trên nhánh mới `v4-zero-tradeoff`.
-- **Đã làm xong**: Kiểm tra sạch trạng thái git và `D:\ST\SillyTavern`, tách nhánh `v4-zero-tradeoff` từ `v3-breakthrough` (`4b312c5`), thiết lập đầy đủ `AGENTS.md`, `PROGRESS.md`, `DECISIONS.md` (`D29–D36`), `docs/V4_ZERO_TRADEOFF_SPEC.md` (`P16..P22`), và `docs/COMPAT_MATRIX.md` (Penta-Shield + Dual-Gear).
-- **File bị biến đổi**: `AGENTS.md`, `PROGRESS.md`, `DECISIONS.md`, `docs/V4_ZERO_TRADEOFF_SPEC.md`, `docs/COMPAT_MATRIX.md`.
-- **Việc phiên tới cần làm ngay**: Khởi chạy Phase `P16` (Cổng G0) theo đúng checklist ở trên: khóa `docs/G0_V4_CONTRACT.md`, tắt mặc định OPFS/IDB (`0 B` ROM), bỏ bản WASM thứ hai trên Main Thread và hạ `characterCache` xuống `<= 8 MiB`.
-- **Cảnh báo rủi ro**: Tuyệt đối không đụng file trong `D:\ST\SillyTavern` core; giữ nguyên `main` (`6f3945d`) và `v3-breakthrough` (`4b312c5`); mọi chỉnh sửa tiếp theo chỉ được phép thực hiện trên nhánh `v4-zero-tradeoff`.
+- **Phiên gần nhất hoàn tất**: Phase `P16` (Cổng `G0`) trên nhánh `v4-zero-tradeoff`.
+- **Đã làm xong**: Đóng băng `docs/G0_V4_CONTRACT.md`; chuyển mặc định `VaultClient`/`vault-worker.js`/`index.js` sang `Zero-ROM` (`storagePreference = 'memory'`, `lz4`, Ring Arena `<= 32 MiB`, `0` OPFS/IDB touches); gỡ hoàn toàn `initWasm()` khỏi `index.js` (1 WASM instance duy nhất trong Worker); hạ `RehydrationGuard.characterCache` xuống `<= 8 MiB`; PASS 100% `test_p16_g0_zero_rom.js` (6/6) cùng toàn bộ hồi quy `test_p8..test_p15` (`node --expose-gc`).
+- **File bị biến đổi**: `docs/G0_V4_CONTRACT.md`, `vault-client.js`, `vault-worker.js`, `index.js`, `rehydration-guard.js`, `test_p16_g0_zero_rom.js`, `test_p11_worker_vault.js`, `test_p15_redteam_e2e.js`, `PROGRESS.md`.
+- **Việc phiên tới cần làm ngay**: Sau khi nhận lệnh Sensei, mở Phase `P17` (Cổng `G1-A`): bật `target-feature=+simd128` trong `crates/st-wasm-core`, gỡ dead-code V2 (`aho_worldbook_scanner.rs`, `simd_tokenizer.rs`, `lz4_chat_vault.rs`) & Zstd hot-path, cài `in_ram_vault.rs` + `simd_html_rewriter.rs`, build `pkg/` & `pkg-node/` và nghiệm thu `cargo test` + `test_p17_wasm_simd.js`.
+- **Cảnh báo rủi ro**: Luôn giữ `storagePreference='memory'` là mặc định Zero-ROM; mọi test legacy cần OPFS/IDB phải truyền `storagePreference` tường minh; không chỉnh sửa `D:\ST\SillyTavern`, `main`, hay `v3-breakthrough`.

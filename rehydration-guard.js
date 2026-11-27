@@ -10,7 +10,7 @@ import { ProxyVariableGuard } from './proxy-variable-guard.js';
 const STRIPPED_SENTINEL = '__ST_RUST_STRIPPED__';
 const UNSET_SENTINEL = '__@@UNSET@@__';
 const MERGE_CONTROL_KEYS = new Set(['avatar', 'avatars', 'filter', 'json_data']);
-const DEFAULT_MAX_CACHE_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_CACHE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_CHATS = 5;
 
 function debugLog(message, ...args) {
@@ -160,7 +160,7 @@ function extractVaultRefHex(value) {
 class RehydrationGuard {
     /**
      * @param {Object} [options={}]
-     * @param {number} [options.maxCacheBytes=67108864] - LRU cap for in-memory character json_data safety cache
+     * @param {number} [options.maxCacheBytes=8388608] - LRU cap for in-memory character json_data safety cache (<= 8 MiB)
      * @param {number} [options.maxChatSnapshots=5] - Bounded LRU count for chat Line 0 / stripped backups
      * @param {number} [options.maxWarmReadBytes=8388608] - Bounded LRU cap for warm cold-chat read cache
      * @param {Function} [options.getOriginalFetch] - Returns un-intercepted native fetch function
@@ -479,8 +479,12 @@ class RehydrationGuard {
             const updatedStr = JSON.stringify(parsed);
 
             const prev = this.characterCache.get(key);
-            if (prev) this.currentCacheBytes -= prev.byteLength;
+            if (prev) {
+                this.currentCacheBytes -= prev.byteLength;
+                this.characterCache.delete(key);
+            }
             if (updatedStr.length <= this.maxCacheBytes) {
+                this._evictIfNeeded(updatedStr.length);
                 this.characterCache.set(key, {
                     avatar: key,
                     name: prev ? prev.name : '',
@@ -489,8 +493,6 @@ class RehydrationGuard {
                     updatedAt: Date.now(),
                 });
                 this.currentCacheBytes += updatedStr.length;
-            } else {
-                this.characterCache.delete(key);
             }
 
             if (doc && doc.querySelector) {
@@ -1693,6 +1695,7 @@ class RehydrationGuard {
             ...this.stats,
             hotCharacterCount: this.characterCache.size,
             hotCacheBytes: this.currentCacheBytes,
+            maxCacheBytes: this.maxCacheBytes,
             knownStrippedCount: this.knownStrippedAvatars.size,
             trackedChats: this.chatCache.size,
             warmReadCacheBytes: this.warmReadCacheBytes,
@@ -1700,4 +1703,4 @@ class RehydrationGuard {
     }
 }
 
-export { RehydrationGuard, STRIPPED_SENTINEL, extractVaultRefHex };
+export { RehydrationGuard, STRIPPED_SENTINEL, extractVaultRefHex, DEFAULT_MAX_CACHE_BYTES };

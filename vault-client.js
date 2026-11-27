@@ -35,21 +35,23 @@ class VaultClient {
     /**
      * @param {Object} [options={}]
      * @param {Function} [options.workerFactory] - Optional custom Worker factory (for Node/harness testing)
-     * @param {number} [options.initTimeoutMs=4000] - Max startup wait for Worker + WASM/OPFS boot
+     * @param {number} [options.initTimeoutMs=4000] - Max startup wait for Worker + WASM/Arena boot
      * @param {number} [options.rpcTimeoutMs=15000] - Per-RPC timeout before fail-safe abort
-     * @param {string} [options.storagePreference='auto'] - 'auto' | 'opfs' | 'idb' | 'memory'
-     * @param {string} [options.codecPreference='zstd'] - 'zstd' | 'lz4'
-     * @param {number} [options.opfsMaxCompressedBytes] - OPFS Auto-LRU cap (default 180 MiB)
+     * @param {string} [options.storagePreference='memory'] - 'memory' (Zero-ROM default) | 'auto' | 'opfs' | 'idb'
+     * @param {string} [options.codecPreference='lz4'] - 'lz4' (v4 default) | 'zstd'
+     * @param {number} [options.arenaMaxBytes] - In-Memory LZ4 Ring Arena cap (default 32 MiB)
+     * @param {number} [options.opfsMaxCompressedBytes] - Optional explicit storage cap override
      */
     constructor(options = {}) {
         this.workerFactory = options.workerFactory || null;
         this.initTimeoutMs = options.initTimeoutMs ?? 4000;
         this.rpcTimeoutMs = options.rpcTimeoutMs ?? 15000;
-        this.storagePreference = options.storagePreference || 'auto';
-        this.codecPreference = options.codecPreference === 'lz4' ? 'lz4' : 'zstd';
-        this.opfsMaxCompressedBytes = Number(options.opfsMaxCompressedBytes) > 0
-            ? Number(options.opfsMaxCompressedBytes)
-            : 180 * 1024 * 1024;
+        this.storagePreference = options.storagePreference || 'memory';
+        this.codecPreference = options.codecPreference === 'zstd' ? 'zstd' : 'lz4';
+        const explicitCap = Number(options.arenaMaxBytes || options.opfsMaxCompressedBytes);
+        const defaultCap = this.storagePreference === 'memory' ? 32 * 1024 * 1024 : 180 * 1024 * 1024;
+        this.arenaMaxBytes = explicitCap > 0 ? explicitCap : defaultCap;
+        this.opfsMaxCompressedBytes = this.arenaMaxBytes;
 
         this.worker = null;
         this.ready = false;
@@ -64,6 +66,9 @@ class VaultClient {
         this.lastStats = {
             initialized: false,
             storageBackend: 'none',
+            zeroRomMode: this.storagePreference === 'memory',
+            romBytesUsed: 0,
+            arenaMaxBytes: this.arenaMaxBytes,
             opfsSupported: false,
             hasSharedArrayBuffer: false,
             linearMemoryBytes: 0,
@@ -81,7 +86,7 @@ class VaultClient {
             packCompactions: 0,
             manifestSkippedSaves: 0,
             opfsMaxCompressedBytes: this.opfsMaxCompressedBytes,
-            memoryFallbackCapped: false,
+            memoryFallbackCapped: this.storagePreference === 'memory',
             fastBootLz4Pending: 0,
         };
     }
@@ -118,6 +123,7 @@ class VaultClient {
                         wasmUrl,
                         storagePreference: this.storagePreference,
                         codecPreference: this.codecPreference,
+                        arenaMaxBytes: this.arenaMaxBytes,
                         opfsMaxCompressedBytes: this.opfsMaxCompressedBytes,
                     },
                     [],
@@ -128,10 +134,18 @@ class VaultClient {
                 this.degraded = false;
                 this.initMeta = res;
                 this.codecPreference = res.codecPreference || this.codecPreference;
+                const effectiveCap = Number(res.arenaMaxBytes || res.opfsMaxCompressedBytes || this.arenaMaxBytes);
+                this.arenaMaxBytes = effectiveCap;
+                this.opfsMaxCompressedBytes = effectiveCap;
                 this.lastStats = {
                     ...this.lastStats,
                     initialized: true,
                     storageBackend: res.storageBackend,
+                    zeroRomMode: Boolean(res.zeroRomMode ?? (res.storageBackend === 'memory')),
+                    romBytesUsed: Number(res.romBytesUsed ?? 0),
+                    arenaMaxBytes: effectiveCap,
+                    opfsMaxCompressedBytes: effectiveCap,
+                    memoryFallbackCapped: Boolean(res.memoryFallbackCapped),
                     codecPreference: this.codecPreference,
                     opfsSupported: Boolean(res.opfsSupported),
                     hasSharedArrayBuffer: Boolean(res.hasSharedArrayBuffer),

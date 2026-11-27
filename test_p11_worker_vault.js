@@ -349,7 +349,10 @@ async function runTests() {
         };
         const idbFactory = createMockIdbFactory();
         const idbRuntime = createVaultWorkerRuntime({ opfsRootOverride: brokenOpfsRoot, idbFactoryOverride: idbFactory });
-        const idbClient = new VaultClient({ workerFactory: () => createMockWorkerBridge(idbRuntime) });
+        const idbClient = new VaultClient({
+            workerFactory: () => createMockWorkerBridge(idbRuntime),
+            storagePreference: 'auto',
+        });
         assert.strictEqual(await idbClient.ensureReady(), true);
         assert.strictEqual(idbClient.getStats().storageBackend, 'idb', 'Must auto-fallback to IndexedDB');
 
@@ -907,7 +910,11 @@ async function runTests() {
         // 7D: Auto-LRU storage cap + OpfsSyncBackend.compactPack() GC (>30% & >= 32KiB dead bytes)
         const capOpfsRoot = createMockOpfsRoot();
         const capRuntime = createVaultWorkerRuntime({ opfsRootOverride: capOpfsRoot, opfsMaxCompressedBytes: 90 * 1024 });
-        const capClient = new VaultClient({ workerFactory: () => createMockWorkerBridge(capRuntime), opfsMaxCompressedBytes: 90 * 1024 });
+        const capClient = new VaultClient({
+            workerFactory: () => createMockWorkerBridge(capRuntime),
+            storagePreference: 'opfs',
+            opfsMaxCompressedBytes: 90 * 1024,
+        });
         assert.strictEqual(await capClient.ensureReady(), true);
         const makeRandomJson = (seed, size) => {
             const bytes = crypto.randomBytes(size).toString('base64');

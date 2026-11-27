@@ -1441,7 +1441,7 @@ async function rawSpliceVaultRefsInJsonBytes(u8, fetchRawEntryFn, fetchJsValueFn
 /**
  * Instantiates a Worker Vault runtime engine (works in Browser Dedicated Worker and Node test harnesses).
  */
-const MEMORY_BACKEND_MAX_COMPRESSED_BYTES = 48 * 1024 * 1024;
+const MEMORY_BACKEND_MAX_COMPRESSED_BYTES = 32 * 1024 * 1024;
 
 export function createVaultWorkerRuntime(overrides = {}) {
     const sessionTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1449,10 +1449,10 @@ export function createVaultWorkerRuntime(overrides = {}) {
     let constants = DEFAULT_CONSTANTS;
     let backend = null;
     let manifest = createEmptyManifest();
-    let codecPref = DEFAULT_CONSTANTS.codecZstd;
-    let codecPrefName = 'zstd';
-    let opfsMaxCompressedBytes = Number(overrides.opfsMaxCompressedBytes) > 0
-        ? Number(overrides.opfsMaxCompressedBytes)
+    let codecPref = DEFAULT_CONSTANTS.codecLz4;
+    let codecPrefName = 'lz4';
+    let opfsMaxCompressedBytes = Number(overrides.arenaMaxBytes || overrides.opfsMaxCompressedBytes) > 0
+        ? Number(overrides.arenaMaxBytes || overrides.opfsMaxCompressedBytes)
         : 180 * 1024 * 1024;
     const streams = new Map();
     const hotBlobCache = new Map(); // Bounded tiny decoded ref cache cleared post-hydrate if desired
@@ -1591,7 +1591,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
         return true;
     }
 
-    async function pruneUnreferencedBlobs(candidateHashes) {
+    async function pruneUnreferencedBlobs(candidateHashes, protectedHashes = null) {
         if (!candidateHashes || candidateHashes.length === 0) return 0;
         const activeRefs = computeContentRefsMap();
         let freedBytes = 0;
@@ -1600,6 +1600,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
             const h = candidateHashes[i];
             if (visited.has(h)) continue;
             visited.add(h);
+            if (protectedHashes && protectedHashes.has(h)) continue;
             if (!activeRefs.has(h) && manifest.blobs[h]) {
                 freedBytes += manifest.blobs[h].compressedBytes || 0;
                 manifest.metrics.totalRawBytes = Math.max(
@@ -1617,11 +1618,13 @@ export function createVaultWorkerRuntime(overrides = {}) {
         return freedBytes;
     }
 
-    async function enforceStorageCap(protectedChatKey = '', protectedCharSet = null) {
+    async function enforceStorageCap(protectedChatKey = '', protectedCharSet = null, options = {}) {
         const effectiveCap = getEffectiveMaxCompressedBytes();
         if (!effectiveCap || manifest.metrics.totalCompressedBytes <= effectiveCap) {
             return { evictedCount: 0, freedBytes: 0, compactedFiles: 0 };
         }
+        const protectedHashes = options && options.protectedHashes instanceof Set ? options.protectedHashes : null;
+        const keepAvatar = options && options.keepAvatar ? String(options.keepAvatar) : '';
         const candidates = [];
         for (const ck of Object.keys(manifest.chats)) {
             if (ck === protectedChatKey) continue;
@@ -1632,7 +1635,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
             });
         }
         for (const av of Object.keys(manifest.chars)) {
-            if (protectedCharSet && protectedCharSet.has(av)) continue;
+            if ((protectedCharSet && protectedCharSet.has(av)) || (keepAvatar && av === keepAvatar)) continue;
             candidates.push({
                 kind: 'char',
                 key: av,
@@ -1654,7 +1657,7 @@ export function createVaultWorkerRuntime(overrides = {}) {
                 delete manifest.chats[c.key];
                 delete manifest.lru.chats[c.key];
                 evictedCount++;
-                const f = await pruneUnreferencedBlobs(hashes);
+                const f = await pruneUnreferencedBlobs(hashes, protectedHashes);
                 freedBytes += f;
             } else if (c.kind === 'char' && manifest.chars[c.key]) {
                 const fields = manifest.chars[c.key];
@@ -1662,7 +1665,32 @@ export function createVaultWorkerRuntime(overrides = {}) {
                 delete manifest.chars[c.key];
                 delete manifest.lru.chars[c.key];
                 evictedCount++;
-                const f = await pruneUnreferencedBlobs(hashes);
+                const f = await pruneUnreferencedBlobs(hashes, protectedHashes);
+                freedBytes += f;
+            }
+        }
+
+        // Zero-ROM Ring Arena wrap-around: if still above cap in memory mode, evict oldest characters
+        // (even if touched in current CHAR_LIST stream), since PNGs remain authoritative on server disk.
+        if (isMemoryBackend() && manifest.metrics.totalCompressedBytes > effectiveCap) {
+            const ringChars = [];
+            for (const av of Object.keys(manifest.chars)) {
+                if (keepAvatar && av === keepAvatar) continue;
+                ringChars.push({
+                    key: av,
+                    lastUsed: Number(manifest.lru.chars[av] || 0),
+                });
+            }
+            ringChars.sort((a, b) => a.lastUsed - b.lastUsed);
+            for (let i = 0; i < ringChars.length && manifest.metrics.totalCompressedBytes > effectiveCap; i++) {
+                const av = ringChars[i].key;
+                const fields = manifest.chars[av];
+                if (!fields) continue;
+                const hashes = Object.keys(fields).map((k) => fields[k]);
+                delete manifest.chars[av];
+                delete manifest.lru.chars[av];
+                evictedCount++;
+                const f = await pruneUnreferencedBlobs(hashes, protectedHashes);
                 freedBytes += f;
             }
         }
@@ -1679,8 +1707,14 @@ export function createVaultWorkerRuntime(overrides = {}) {
         return { evictedCount, freedBytes, compactedFiles };
     }
 
-    async function selectStorageBackend(preference = 'auto') {
-        const pref = preference || 'auto';
+    async function selectStorageBackend(preference = 'memory') {
+        const pref = preference || 'memory';
+        if (pref === 'memory') {
+            const mem = new MemoryStv3Backend();
+            await mem.init();
+            return mem;
+        }
+
         const opfsRoot = overrides.opfsRootOverride !== undefined
             ? overrides.opfsRootOverride
             : (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.getDirectory === 'function'
@@ -1876,6 +1910,15 @@ export function createVaultWorkerRuntime(overrides = {}) {
                 }
                 pending.push({ fieldPath: meta.fieldPath, hash64 });
             }
+            if (isMemoryBackend() && manifest.metrics.totalCompressedBytes > getEffectiveMaxCompressedBytes()) {
+                const protectedHashes = new Set([hash64]);
+                for (const items of stream.pendingCharFields.values()) {
+                    for (let p = 0; p < items.length; p++) {
+                        protectedHashes.add(items[p].hash64);
+                    }
+                }
+                await enforceStorageCap('', null, { keepAvatar: avatar, protectedHashes });
+            }
         } else {
             if (meta.elementIndex === 0) {
                 stream.line0Hashes.push(hash64);
@@ -1970,8 +2013,9 @@ export function createVaultWorkerRuntime(overrides = {}) {
                     if (payload && payload.codecPreference !== undefined) {
                         setActiveCodec(payload.codecPreference);
                     }
-                    if (payload && Number(payload.opfsMaxCompressedBytes) > 0) {
-                        opfsMaxCompressedBytes = Number(payload.opfsMaxCompressedBytes);
+                    const requestedCap = Number(payload && (payload.arenaMaxBytes || payload.opfsMaxCompressedBytes));
+                    if (requestedCap > 0) {
+                        opfsMaxCompressedBytes = requestedCap;
                     }
                     if (!initialized) {
                         const wasmOk = overrides.wasmInitOverride
@@ -1987,16 +2031,20 @@ export function createVaultWorkerRuntime(overrides = {}) {
                         if (payload && payload.codecPreference !== undefined) {
                             setActiveCodec(payload.codecPreference);
                         }
-                        backend = await selectStorageBackend(payload.storagePreference || 'auto');
+                        backend = await selectStorageBackend(payload.storagePreference || 'memory');
                         const persisted = await backend.loadManifest();
                         manifest = normalizeManifestShape(persisted);
                         initialized = true;
                     }
+                    const effectiveCap = getEffectiveMaxCompressedBytes();
                     return wrapOk({
                         coreVersion: getWasmCoreVersion(),
                         storageBackend: backend.name,
+                        zeroRomMode: isMemoryBackend(),
+                        romBytesUsed: isMemoryBackend() ? 0 : manifest.metrics.totalCompressedBytes,
+                        arenaMaxBytes: effectiveCap,
                         codecPreference: codecPrefName,
-                        opfsMaxCompressedBytes: getEffectiveMaxCompressedBytes(),
+                        opfsMaxCompressedBytes: effectiveCap,
                         memoryFallbackCapped: isMemoryBackend(),
                         linearMemoryBytes: getLinearMemoryBytes(),
                         hasSharedArrayBuffer: false,
@@ -2471,6 +2519,9 @@ export function createVaultWorkerRuntime(overrides = {}) {
                                 strippedAvatars: Array.from(stream.strippedAvatars),
                                 linearMemoryBytes: getLinearMemoryBytes(),
                                 storageBackend: backend.name,
+                                zeroRomMode: isMemoryBackend(),
+                                romBytesUsed: isMemoryBackend() ? 0 : manifest.metrics.totalCompressedBytes,
+                                arenaMaxBytes: effectiveCap,
                             },
                             _scrubberStats: scrubberStats,
                         },
@@ -2741,11 +2792,15 @@ export function createVaultWorkerRuntime(overrides = {}) {
                         manifest.metrics.totalCompressedBytes > 0
                             ? Number((manifest.metrics.totalRawBytes / manifest.metrics.totalCompressedBytes).toFixed(2))
                             : 1;
+                    const effectiveCap = getEffectiveMaxCompressedBytes();
                     return wrapOk({
                         initialized,
                         storageBackend: backend ? backend.name : 'none',
+                        zeroRomMode: isMemoryBackend(),
+                        romBytesUsed: isMemoryBackend() ? 0 : manifest.metrics.totalCompressedBytes,
+                        arenaMaxBytes: effectiveCap,
                         codecPreference: codecPrefName,
-                        opfsMaxCompressedBytes: getEffectiveMaxCompressedBytes(),
+                        opfsMaxCompressedBytes: effectiveCap,
                         memoryFallbackCapped: isMemoryBackend(),
                         fastBootLz4Pending: pendingZstdRecompress.size,
                         opfsSupported: backend ? backend.name === 'opfs-sync' : false,
@@ -2803,6 +2858,8 @@ export function createVaultWorkerRuntime(overrides = {}) {
         _debugGetState: () => ({ backend, manifest, streams, constants }),
     };
 }
+
+export { MEMORY_BACKEND_MAX_COMPRESSED_BYTES };
 
 // Auto-bind Dedicated Worker message loop when executing inside Web Worker GlobalScope
 if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typeof window === 'undefined') {

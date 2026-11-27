@@ -989,7 +989,7 @@ async function runRedTeamE2E() {
         }
         await opfsClient.shutdown();
 
-        // 5E: Memory fallback lowers cap automatically to 48 MiB
+        // 5E: Memory fallback lowers cap automatically to 32 MiB (Zero-ROM default)
         const memRuntime = createVaultWorkerRuntime();
         const memClient = new VaultClient({
             workerFactory: () => createWorkerBridge(memRuntime),
@@ -999,7 +999,9 @@ async function runRedTeamE2E() {
         const memStats = await memClient.refreshStats();
         assert.strictEqual(memStats.storageBackend, 'memory');
         assert.strictEqual(memStats.memoryFallbackCapped, true);
-        assert.strictEqual(memStats.opfsMaxCompressedBytes, 48 * 1024 * 1024, 'Memory fallback cap MUST be 48 MiB');
+        assert.strictEqual(memStats.zeroRomMode, true);
+        assert.strictEqual(memStats.romBytesUsed, 0);
+        assert.strictEqual(memStats.opfsMaxCompressedBytes, 32 * 1024 * 1024, 'Memory Zero-ROM cap MUST be 32 MiB');
         await memClient.shutdown();
 
         // 5D: Shadow DOM uiState preservation across dehydrate -> Shadow -> Click-to-Rehydrate
