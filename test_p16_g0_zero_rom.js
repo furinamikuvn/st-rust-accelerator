@@ -187,7 +187,13 @@ async function runTests() {
 
         const chatOrig = [
             { user_name: 'Sensei', chat_metadata: { multiverse_hypervisor: { state: 'M'.repeat(16384), epoch: 4 } } },
-            { name: 'ZeroRomCard', mes: 'Old message', variables: { hp: 100, inventory: 'Sword '.repeat(1200) } },
+            {
+                name: 'ZeroRomCard',
+                mes: 'Old message',
+                variables: { hp: 100, inventory: 'Sword '.repeat(1200) },
+                swipes: ['S'.repeat(6000)],
+                extra: { world_backstage_v1: { state: 'W'.repeat(8000) } },
+            },
             { name: 'ZeroRomCard', mes: 'Recent message', variables: { hp: 99, inventory: 'Shield '.repeat(1200) } },
         ];
         const guard = new RehydrationGuard({ vaultClient: client });
@@ -198,7 +204,10 @@ async function runTests() {
         );
         const scrubbedChat = await chatResp.json();
         assert(scrubbedChat[0].chat_metadata.multiverse_hypervisor.__st_rust_vault_ref);
-        assert(scrubbedChat[1].variables.__st_rust_vault_ref);
+        assert(scrubbedChat[1].extra.world_backstage_v1.__st_rust_vault_ref, 'D37: allowlisted extra.world_backstage_v1 must cold-scrub');
+        assert.strictEqual(scrubbedChat[1].variables.__st_rust_vault_ref, undefined, 'D37: old msg variables must NEVER scrub');
+        assert.strictEqual(scrubbedChat[1].variables.hp, 100);
+        assert.strictEqual(scrubbedChat[1].swipes[0], 'S'.repeat(6000), 'D37: old msg swipes must NEVER scrub');
         assert.strictEqual(scrubbedChat[2].variables.__st_rust_vault_ref, undefined, 'Tail message must stay hydrated');
 
         const saveInit = {

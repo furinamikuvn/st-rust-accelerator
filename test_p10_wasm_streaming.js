@@ -261,8 +261,15 @@ async function runTests() {
     assert.ok(bookBlob0, 'Missing captured character_book blob');
     assert.deepStrictEqual(JSON.parse(Buffer.from(bookBlob0.data).toString('utf8')), trickyBook);
 
-    // Verify ModeChatLoad at prime 137B chunk splits with keepLastMessages protection
+    // Verify ModeChatLoad D37 strict allowlist at prime 137B chunk splits
     const coldMetaBlob = { mv_state: 'Dữ liệu đồ sộ 提瓦特 🌸 '.repeat(120) };
+    const coldWbMetaBlob = { schemaVersion: 14, state: 'WB_META '.repeat(120) };
+    const coldWbExtraBlob = { turnState: 'WB_EXTRA '.repeat(120) };
+    const preservedMetaVars = { quest: 'Archon_D37', big: 'MV '.repeat(250) };
+    const preservedMetaSheets = [{ uid: 's1', name: 'Inventory', rows: 'SH '.repeat(250) }];
+    const preservedMsgVars = [{ big: 'V1 '.repeat(300) }];
+    const preservedMsgReasoning = 'Suy nghĩ dài '.repeat(200);
+    const preservedMsgSwipes = ['A'.repeat(2000)];
     const hotLastVars = { hp: 100, note: 'Biến active cuối cùng ✨' };
     const chatFixture = [
         {
@@ -270,10 +277,23 @@ async function runTests() {
             character_name: 'Tawa',
             chat_metadata: {
                 integrity: 'keep_me',
+                variables: preservedMetaVars,
+                sheets: preservedMetaSheets,
+                custom_other: { keep: 'K'.repeat(1200) },
                 multiverse_hypervisor: coldMetaBlob,
+                world_backstage_v1: coldWbMetaBlob,
             },
         },
-        { name: 'Tawa', mes: 'Old msg 1', extra: { reasoning: 'Suy nghĩ dài '.repeat(200) }, variables: [{ big: 'V1 '.repeat(300) }] },
+        {
+            name: 'Tawa',
+            mes: 'Old msg 1',
+            extra: {
+                reasoning: preservedMsgReasoning,
+                world_backstage_v1: coldWbExtraBlob,
+            },
+            variables: preservedMsgVars,
+            swipes: preservedMsgSwipes,
+        },
         { name: 'User', mes: 'Recent tail msg 2', variables: [hotLastVars], swipes: ['A'.repeat(2000)] },
         { name: 'Tawa', mes: 'Latest tail msg 3 🌸', variables: [hotLastVars], swipes: ['B'.repeat(2000)] },
     ];
@@ -282,20 +302,27 @@ async function runTests() {
         scrubFlags:
             SCRUB_FLAG_CHAT_COLD_META |
             SCRUB_FLAG_CHAT_COLD_MSG_BLOAT |
+            (1 << 4) | // Even if SCRUB_FLAG_CHAT_FORCE_VARS is passed, D37 must NOT scrub variables/swipes/reasoning/sheets
             SCRUB_FLAG_CAPTURE_BLOBS,
         coldThresholdBytes: 512,
         keepLastMessages: 2,
-        expectedTotalMessages: 4, // total array length 4 -> indices >= 2 protected!
+        expectedTotalMessages: 4,
         chunkSize: 137,
         collectBlobs: true,
     });
     const parsedChat = JSON.parse(Buffer.from(chatScrubRes.outBytes).toString('utf8'));
     assert.strictEqual(parsedChat[0].chat_metadata.integrity, 'keep_me');
+    assert.deepStrictEqual(parsedChat[0].chat_metadata.variables, preservedMetaVars, 'D37: chat_metadata.variables must be preserved verbatim');
+    assert.deepStrictEqual(parsedChat[0].chat_metadata.sheets, preservedMetaSheets, 'D37: chat_metadata.sheets must be preserved verbatim');
+    assert.strictEqual(parsedChat[0].chat_metadata.custom_other.keep, 'K'.repeat(1200), 'D37: non-allowlisted chat_metadata keys must be preserved verbatim');
     assert.ok(parsedChat[0].chat_metadata.multiverse_hypervisor.__st_rust_vault_ref);
-    assert.ok(parsedChat[1].extra.reasoning.__st_rust_vault_ref);
-    assert.ok(parsedChat[1].variables.__st_rust_vault_ref);
-    assert.deepStrictEqual(parsedChat[2].variables[0], hotLastVars, 'keepLastMessages must protect message 2 variables');
-    assert.strictEqual(parsedChat[3].swipes[0], 'B'.repeat(2000), 'keepLastMessages must protect latest swipes');
+    assert.ok(parsedChat[0].chat_metadata.world_backstage_v1.__st_rust_vault_ref);
+    assert.strictEqual(parsedChat[1].extra.reasoning, preservedMsgReasoning, 'D37: msg.extra.reasoning must be preserved verbatim');
+    assert.deepStrictEqual(parsedChat[1].variables, preservedMsgVars, 'D37: msg.variables must be preserved verbatim');
+    assert.deepStrictEqual(parsedChat[1].swipes, preservedMsgSwipes, 'D37: msg.swipes must be preserved verbatim');
+    assert.ok(parsedChat[1].extra.world_backstage_v1.__st_rust_vault_ref);
+    assert.deepStrictEqual(parsedChat[2].variables[0], hotLastVars, 'D37: tail message variables preserved verbatim');
+    assert.strictEqual(parsedChat[3].swipes[0], 'B'.repeat(2000), 'D37: latest swipes preserved verbatim');
 
     const mvBlob = chatScrubRes.blobs.find((b) => b.meta.fieldPath === 'chat_metadata.multiverse_hypervisor');
     assert.ok(mvBlob);

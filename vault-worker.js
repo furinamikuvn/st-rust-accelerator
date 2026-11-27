@@ -2103,7 +2103,6 @@ export function createVaultWorkerRuntime(overrides = {}) {
                             ? (constants.scrubFlagCharJsonData | constants.scrubFlagCharColdSubtrees | constants.scrubFlagCaptureBlobs)
                             : (constants.scrubFlagChatColdMeta |
                                constants.scrubFlagChatColdMsgBloat |
-                               constants.scrubFlagChatForceVars |
                                constants.scrubFlagCaptureBlobs);
 
                     const scrubFlags = payload.scrubFlags !== undefined ? payload.scrubFlags : defaultFlags;
@@ -2440,11 +2439,11 @@ export function createVaultWorkerRuntime(overrides = {}) {
                         }
                     }
 
-                    // Rehydrate hot last-K tail messages for MODE_CHAT_LOAD unknown-length stream
+                    // Rehydrate hot last-K tail messages for MODE_CHAT_LOAD unknown-length stream (D37 allowlist)
                     if (stream.tailBuffer) {
                         const hotOnlyKeys = stream.hydrateTailAllRefs
                             ? null
-                            : new Set(['variables', 'swipes', 'reasoning', 'world_backstage', 'world_backstage_v1']);
+                            : new Set(['world_backstage', 'world_backstage_v1']);
                         for (let i = 0; i < stream.tailBuffer.tailQueue.length; i++) {
                             const item = stream.tailBuffer.tailQueue[i];
                             let emittedBytes = item.bytes;

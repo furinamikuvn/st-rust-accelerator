@@ -578,6 +578,7 @@ async function runRedTeamE2E() {
 
         // Stream & SHA-256 verify all 4 heavy real chats (Teyvat3, Mushoku, Trình Mô Phỏng, Thế Chiến)
         const chatMetrics = [];
+        let allowlistedChatsStripped = 0;
         for (const hc of HEAVY_CHATS) {
             const parsed = parseJsonlChat(hc.path);
             const chatKey = `${hc.avatar}::${hc.name}`;
@@ -589,6 +590,8 @@ async function runRedTeamE2E() {
             assert(streamedChatResp, `Chat stream failed for ${hc.name}`);
             const strippedChatText = await streamedChatResp.text();
             const strippedArr = JSON.parse(strippedChatText);
+            const hasAllowlistedRefs = strippedChatText.includes('__st_rust_vault_ref');
+            if (hasAllowlistedRefs) allowlistedChatsStripped++;
 
             // Simulate user editing/saving via /api/chats/save (plain + gzip)
             const expectedSha = sha256(JSON.stringify(parsed.messages));
@@ -603,7 +606,11 @@ async function runRedTeamE2E() {
                 }),
             };
             const guardRes = await guard.guardChatSaveInit(saveInit);
-            assert(guardRes && guardRes.modified, `${hc.name} save must trigger rehydration`);
+            assert.strictEqual(
+                Boolean(guardRes && guardRes.modified),
+                hasAllowlistedRefs,
+                `${hc.name} save modified flag must match whether allowlisted vault refs were scrubbed`
+            );
             const savedParsed = JSON.parse(Buffer.from(saveInit.body).toString('utf8'));
             assert.strictEqual(
                 sha256(JSON.stringify(savedParsed.chat)),
@@ -624,7 +631,7 @@ async function runRedTeamE2E() {
                 body: gzBody,
             };
             const gzRes = await guard.guardChatSaveInit(gzInit);
-            assert(gzRes && gzRes.modified);
+            assert.strictEqual(Boolean(gzRes && gzRes.modified), hasAllowlistedRefs);
             const gunzipped = JSON.parse(zlib.gunzipSync(Buffer.from(gzInit.body)).toString('utf8'));
             assert.strictEqual(sha256(JSON.stringify(gunzipped.chat)), expectedSha, `Gzip round-trip failed for ${hc.name}`);
 
@@ -635,6 +642,7 @@ async function runRedTeamE2E() {
                 strippedMB: (Buffer.byteLength(strippedChatText, 'utf8') / 1048576).toFixed(2),
             });
         }
+        assert(allowlistedChatsStripped >= 1, 'At least one heavy chat (MVH/WorldBackstage) must trigger D37 cold scrubbing');
 
         const postVaultStats = await client.refreshStats();
         assert(postVaultStats.linearMemoryBytes <= 8 * 1024 * 1024, 'Post-load WASM linear memory must stay <= 8 MiB');
@@ -881,16 +889,20 @@ async function runRedTeamE2E() {
         assert.strictEqual(statsAfterReplace.charEntries, 1);
         assert.strictEqual(statsAfterReplace.blobsStored, 1, 'Only new cardA2 blob should remain in OPFS manifest');
 
-        // 5B: Line 0 <= 4 MiB threshold auto-warm + GENERATION_STARTED message pre-hydration
+        // 5B: D37 Allowlist + Line 0 <= 4 MiB auto-warm + GENERATION_STARTED / CHAT_COMPLETION_PROMPT_READY / GENERATION_AFTER_COMMANDS pre-hydration
         const smallCustomField = { customKey: 'warm-me', padding: 'W'.repeat(8192) };
-        const megaMvhBlob = { mvhHuge: 'M'.repeat(4.5 * 1024 * 1024) };
+        const smallWbMeta = { schemaVersion: 14, warmKey: 'wb-warm-me', padding: 'B'.repeat(8192) };
+        // > 8 MiB (exceeds maxTotalBytes) to verify skipped oversized MVH does NOT starve prehydrateGenerationMessages budget
+        const megaMvhBlob = { mvhHuge: 'M'.repeat(8.5 * 1024 * 1024) };
         const chatSample = [
             {
                 user_name: 'Sensei',
                 character_name: 'Tawa',
                 chat_metadata: {
                     variables: { hp: 100, pad: 'V'.repeat(6000) },
+                    sheets: [{ uid: 's1', rows: 'S'.repeat(6000) }],
                     custom_p15_ext: smallCustomField,
+                    world_backstage_v1: smallWbMeta,
                     multiverse_hypervisor: megaMvhBlob,
                 },
             },
@@ -899,6 +911,19 @@ async function runRedTeamE2E() {
                 is_user: false,
                 mes: 'Old turn',
                 variables: { turn: 1, pad: 'P'.repeat(6000) },
+                swipes: ['OldSwipe '.repeat(800)],
+                extra: {
+                    reasoning: 'OldReasoning '.repeat(500),
+                    world_backstage_v1: { turn: 1, state: 'E'.repeat(6000) },
+                },
+            },
+            {
+                name: 'Tawa',
+                is_user: false,
+                mes: 'Old turn 2',
+                extra: {
+                    world_backstage: { turn: 2, state: 'F'.repeat(6000) },
+                },
             },
             ...Array.from({ length: 16 }, (_, idx) => ({
                 name: 'Tawa',
@@ -919,37 +944,63 @@ async function runRedTeamE2E() {
             }
         );
         const streamedChatArr = JSON.parse(await streamedChat.text());
-        // Check >4 MiB MVH stayed stripped while <=4 MiB fields auto-warmed in Line 0 or via RehydrationGuard
+        // Check >4 MiB MVH stayed stripped while <=4 MiB allowlisted world_backstage_v1 auto-warmed and D37 non-allowlisted fields stayed verbatim
         assert(
             extractVaultRefHex(streamedChatArr[0].chat_metadata.multiverse_hypervisor),
             'Mega blob > 4 MiB must stay cold after STREAM_END'
         );
         assert.strictEqual(
+            streamedChatArr[0].chat_metadata.world_backstage_v1.warmKey,
+            'wb-warm-me',
+            'Allowlisted Line 0 world_backstage_v1 <= 4 MiB must auto-warm immediately'
+        );
+        assert.strictEqual(
             streamedChatArr[0].chat_metadata.custom_p15_ext.customKey,
             'warm-me',
-            'Custom Line 0 field <= 4 MiB must auto-warm immediately'
+            'D37: Custom Line 0 field must remain verbatim'
         );
+        assert.strictEqual(streamedChatArr[0].chat_metadata.variables.hp, 100, 'D37: chat_metadata.variables must remain verbatim');
+        assert.strictEqual(streamedChatArr[0].chat_metadata.sheets[0].uid, 's1', 'D37: chat_metadata.sheets must remain verbatim');
+        assert.strictEqual(streamedChatArr[1].variables.turn, 1, 'D37: msg.variables must remain verbatim');
+        assert.strictEqual(streamedChatArr[1].swipes[0], 'OldSwipe '.repeat(800), 'D37: msg.swipes must remain verbatim');
+        assert.strictEqual(streamedChatArr[1].extra.reasoning, 'OldReasoning '.repeat(500), 'D37: msg.extra.reasoning must remain verbatim');
+
         const testGuard = new RehydrationGuard({ vaultClient: opfsClient });
         testGuard.markStrippedChat(chatKey);
-        assert(extractVaultRefHex(streamedChatArr[1].variables), 'Old message #1 >15 tail starts cold');
+        assert(extractVaultRefHex(streamedChatArr[1].extra.world_backstage_v1), 'Old message #1 allowlisted extra.world_backstage_v1 >15 tail starts cold');
         const genRes = await testGuard.prehydrateGenerationMessages(streamedChatArr, chatKey);
-        assert(genRes.hydratedFields >= 1, 'GENERATION_STARTED prehydrate must warm old message cold refs');
-        assert.strictEqual(streamedChatArr[1].variables.turn, 1);
+        assert(genRes.hydratedFields >= 2, 'prehydrateGenerationMessages must warm old message allowlisted world_backstage* cold refs');
+        assert.strictEqual(streamedChatArr[1].extra.world_backstage_v1.turn, 1);
+        assert.strictEqual(streamedChatArr[2].extra.world_backstage.turn, 2);
 
         // 5A.2: wrappedFetch eviction on /api/chats/delete, /api/chats/group/delete, /api/chats/rename, /api/characters/import
         const prevWin = globalThis.window;
         try {
             const eventHandlers = new Map();
+            const emitTestEvent = async (evName) => {
+                const list = eventHandlers.get(evName) || [];
+                for (const fn of list) await fn();
+            };
             globalThis.window = {
                 SillyTavern: {
                     getContext: () => ({
                         characters: [],
                         chat: streamedChatArr,
                         chatMetadata: streamedChatArr[0].chat_metadata,
-                        eventTypes: {},
+                        eventTypes: {
+                            GENERATION_STARTED: 'generation_started',
+                            GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
+                            CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
+                        },
                         eventSource: {
-                            on(ev, fn) { eventHandlers.set(ev, fn); },
-                            makeFirst(ev, fn) { eventHandlers.set(ev, fn); },
+                            on(ev, fn) {
+                                if (!eventHandlers.has(ev)) eventHandlers.set(ev, []);
+                                eventHandlers.get(ev).push(fn);
+                            },
+                            makeFirst(ev, fn) {
+                                if (!eventHandlers.has(ev)) eventHandlers.set(ev, []);
+                                eventHandlers.get(ev).unshift(fn);
+                            },
                         },
                     }),
                 },
@@ -965,6 +1016,45 @@ async function runRedTeamE2E() {
             singletonRehydrationGuard.registerKnownStrippedAvatars(['Genshin_Alpha.png'], true);
             singletonRehydrationGuard.captureCharacter('Genshin_Alpha.png', '{"cached":true}');
             initNetworkInterceptor();
+            const { installEventSourceHooks: installEvHooks } = await import('./index.js');
+            installEvHooks();
+
+            // Verify P23 pre-hydrate hooks on CHAT_COMPLETION_PROMPT_READY and GENERATION_AFTER_COMMANDS (generateRaw without GENERATION_STARTED)
+            // Also verify ctx.chatMetadata hydrates even when distinct from streamedChatArr[0].chat_metadata (post-updateChatMetadata / data.shift)
+            let activeTestMeta = streamedChatArr[0].chat_metadata;
+            const prevGetCtx = globalThis.window.SillyTavern.getContext;
+            globalThis.window.SillyTavern.getContext = () => ({
+                ...prevGetCtx(),
+                chat: streamedChatArr,
+                chatMetadata: activeTestMeta,
+            });
+
+            const streamedPromptReady = await opfsClient.streamResponse(
+                makeResp(JSON.stringify(chatSample)),
+                { mode: 'CHAT_LOAD', coldThresholdBytes: 4096, keepLastMessages: 15, expectedTotalMessages: 0, chatKey }
+            );
+            const chatForPromptHook = JSON.parse(await streamedPromptReady.text());
+            const shiftedHeader = chatForPromptHook.shift();
+            activeTestMeta = { ...shiftedHeader.chat_metadata };
+            streamedChatArr.splice(0, streamedChatArr.length, ...chatForPromptHook);
+            assert(extractVaultRefHex(activeTestMeta.world_backstage_v1), 'ctx.chatMetadata.world_backstage_v1 must start cold before CHAT_COMPLETION_PROMPT_READY');
+            assert(extractVaultRefHex(streamedChatArr[0].extra.world_backstage_v1), 'Shifted msg[0].extra.world_backstage_v1 must start cold before CHAT_COMPLETION_PROMPT_READY');
+            await emitTestEvent('chat_completion_prompt_ready');
+            assert.strictEqual(activeTestMeta.world_backstage_v1.warmKey, 'wb-warm-me', 'CHAT_COMPLETION_PROMPT_READY must pre-hydrate distinct ctx.chatMetadata.world_backstage_v1');
+            assert.strictEqual(streamedChatArr[0].extra.world_backstage_v1.turn, 1, 'CHAT_COMPLETION_PROMPT_READY must pre-hydrate allowlisted world_backstage_v1');
+
+            const streamedAfterCmd = await opfsClient.streamResponse(
+                makeResp(JSON.stringify(chatSample)),
+                { mode: 'CHAT_LOAD', coldThresholdBytes: 4096, keepLastMessages: 15, expectedTotalMessages: 0, chatKey }
+            );
+            const chatForAfterCmdHook = JSON.parse(await streamedAfterCmd.text());
+            activeTestMeta = { ...chatForAfterCmdHook[0].chat_metadata };
+            streamedChatArr.splice(0, streamedChatArr.length, ...chatForAfterCmdHook);
+            assert(extractVaultRefHex(activeTestMeta.world_backstage_v1), 'Distinct ctx.chatMetadata.world_backstage_v1 must start cold before GENERATION_AFTER_COMMANDS');
+            assert(extractVaultRefHex(streamedChatArr[2].extra.world_backstage), 'Must start cold before GENERATION_AFTER_COMMANDS');
+            await emitTestEvent('GENERATION_AFTER_COMMANDS');
+            assert.strictEqual(activeTestMeta.world_backstage_v1.warmKey, 'wb-warm-me', 'GENERATION_AFTER_COMMANDS must pre-hydrate distinct ctx.chatMetadata even when chat[0].chat_metadata exists');
+            assert.strictEqual(streamedChatArr[2].extra.world_backstage.turn, 2, 'GENERATION_AFTER_COMMANDS must pre-hydrate allowlisted world_backstage');
 
             // Trigger /api/characters/import -> must invalidate cached/worker char
             await globalThis.window.fetch('/api/characters/import', { method: 'POST', body: 'import' });

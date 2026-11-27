@@ -1669,7 +1669,6 @@ class RehydrationGuard {
                     mvhHydrated = true;
                 }
             } else {
-                totalBytes += res.bytes;
                 if (res.oversized) {
                     skippedOversizedFields.push(k);
                     if (!skippedReason || k === 'variables') {
@@ -1738,6 +1737,7 @@ class RehydrationGuard {
 
         // First ensure header `chat_metadata` satisfies the <= 4 MiB threshold policy
         const warmMeta = await this.hydrateWarmChatVariables(chatArray, chatKey, {
+            chatMetadata: options.chatMetadata,
             autoWarmMaxFieldBytes: maxFieldBytes,
             hydrateMultiverseHypervisor: Boolean(options.hydrateMultiverseHypervisor),
         });

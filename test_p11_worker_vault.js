@@ -488,10 +488,12 @@ async function runTests() {
         const mushokuPath = 'D:/ST/SillyTavern/data/default-user/chats/【Mira】Thất Nghiệp Chuyển Sinh[mushokutensei] V2.7/【Mira】Thất Nghiệp Chuyển Sinh[mushokutensei] V2.7 - 2026-09-17@14h35m45s608ms imported.jsonl';
         if (fs.existsSync(mushokuPath)) {
             const mushokuOrig = fs.readFileSync(mushokuPath, 'utf8').split(/\r?\n/).filter(Boolean).map(JSON.parse);
-            // Add 4 identical variable blobs on earlier messages to explicitly prove swipe variable dedup on top of real data
+            // D37: variables/swipes/reasoning are NEVER scrubbed; verify non-mutation on >=5KB variables AND blob dedup on allowlisted extra.world_backstage_v1
             const sharedVar = { mvu_version: 2, stats: { hp: 100, mp: 500, inventory: 'Sword '.repeat(800) } };
+            const sharedWbExtra = { schemaVersion: 14, turnSnapshot: { hp: 100, lorePad: 'WB_DEDUP_'.repeat(600) } };
             for (let i = 1; i <= 4; i++) {
                 mushokuOrig[i].variables = structuredClone(sharedVar);
+                mushokuOrig[i].extra = { ...(mushokuOrig[i].extra || {}), world_backstage_v1: structuredClone(sharedWbExtra) };
             }
             const origChatJson = JSON.stringify(mushokuOrig);
 
@@ -503,13 +505,15 @@ async function runTests() {
             const scrubbedChat = await streamedChatResp.json();
             assert.strictEqual(scrubbedChat.length, mushokuOrig.length, 'Streamed chat message count must be 100% preserved');
 
-            // Verify Line 0 heavy metadata scrubbed to __st_rust_vault_ref
-            assert(scrubbedChat[0].chat_metadata.world_backstage_v1.__st_rust_vault_ref, 'Mushoku Line0 world_backstage_v1 must offload to OPFS ref');
+            // Verify Line 0 allowlisted world_backstage_v1 scrubbed to __st_rust_vault_ref
+            assert(scrubbedChat[0].chat_metadata.world_backstage_v1.__st_rust_vault_ref, 'Mushoku Line0 world_backstage_v1 must offload to vault ref');
 
-            // Verify messages 1..N-15 had variables stripped to __st_rust_vault_ref
-            assert(scrubbedChat[1].variables.__st_rust_vault_ref, 'Older message variables must offload to OPFS ref');
+            // D37: Verify messages 1..4 variables are preserved verbatim while allowlisted extra.world_backstage_v1 offloads to vault ref
+            assert.strictEqual(scrubbedChat[1].variables.__st_rust_vault_ref, undefined, 'D37: Older message variables must NEVER be scrubbed');
+            assert.deepStrictEqual(scrubbedChat[1].variables, sharedVar, 'D37: Older message variables must remain verbatim');
+            assert(scrubbedChat[1].extra.world_backstage_v1.__st_rust_vault_ref, 'D37: Older message extra.world_backstage_v1 must offload to vault ref');
 
-            // Verify last K (15) messages kept variables/swipes/reasoning hydrated & usable in RAM!
+            // Verify last K (15) messages kept variables/swipes/reasoning/world_backstage* hydrated & usable in RAM!
             const tailStart = scrubbedChat.length - 15;
             for (let i = tailStart; i < scrubbedChat.length; i++) {
                 const msg = scrubbedChat[i];
@@ -523,6 +527,9 @@ async function runTests() {
                 if (msg.extra && msg.extra.reasoning) {
                     assert.strictEqual(typeof msg.extra.reasoning, 'string', `Tail message ${i} reasoning must remain hydrated string`);
                 }
+                if (msg.extra && msg.extra.world_backstage_v1) {
+                    assert.strictEqual(msg.extra.world_backstage_v1.__st_rust_vault_ref, undefined, `Tail message ${i} extra.world_backstage_v1 must remain hydrated`);
+                }
             }
 
             // CoW tail dedup isolation check
@@ -530,7 +537,7 @@ async function runTests() {
             assert(tailDedupRes !== undefined);
 
             const workerStats = await client.refreshStats();
-            assert(workerStats.dedupHits >= 3, `Expected Swipe Variable Dedup hits >= 3, got ${workerStats.dedupHits}`);
+            assert(workerStats.dedupHits >= 3, `Expected allowlisted world_backstage_v1 dedup hits >= 3, got ${workerStats.dedupHits}`);
 
             // HYDRATE_LINE0 & HYDRATE_MESSAGES
             const line0Restored = await client.hydrateLine0('Mushoku::main');
@@ -890,9 +897,12 @@ async function runTests() {
             () => guard.markStrippedChat('Hybrid::c1')
         );
         const scrubbedChat = await streamedChat.json();
+        assert.strictEqual(scrubbedChat[0].chat_metadata.variables.__st_rust_vault_ref, undefined, 'D37: >2MiB chat_metadata.variables must never be scrubbed');
+        assert.strictEqual(scrubbedChat[1].variables.__st_rust_vault_ref, undefined, 'D37: msg.variables must never be scrubbed');
+        assert(scrubbedChat[0].chat_metadata.world_backstage_v1.__st_rust_vault_ref, 'Allowlisted chat_metadata.world_backstage_v1 starts scrubbed');
+        assert(scrubbedChat[1].extra.world_backstage.__st_rust_vault_ref, 'Allowlisted extra.world_backstage starts scrubbed on old msg');
         const warmRes = await guard.hydrateWarmChatVariables(scrubbedChat, 'Hybrid::c1', { hydrateWorldBackstage: true });
         assert.strictEqual(warmRes.worldBackstageHydrated, true, 'world_backstage_v1 MUST warm-hydrate automatically');
-        assert.strictEqual(scrubbedChat[0].chat_metadata.variables.__st_rust_vault_ref, undefined, '>2MiB chat_metadata.variables MUST warm-hydrate under 32MiB cap');
         assert.strictEqual(Object.keys(scrubbedChat[0].chat_metadata.variables).length, 65);
         assert.strictEqual(scrubbedChat[0].chat_metadata.world_backstage_v1.__st_rust_vault_ref, undefined);
         // Simulate third-party mutation next to __st_rust_vault_ref on an older message + __st_rust_stripped markers at first/middle/last key
@@ -937,7 +947,7 @@ async function runTests() {
             return JSON.stringify({ seed, blob: bytes });
         };
         for (let c = 0; c < 4; c++) {
-            const chatPay = [{ user_name: 'U', chat_metadata: { heavy_meta: JSON.parse(makeRandomJson(c, 50000)) } }, { name: 'C', mes: 'hi' }];
+            const chatPay = [{ user_name: 'U', chat_metadata: { multiverse_hypervisor: JSON.parse(makeRandomJson(c, 50000)) } }, { name: 'C', mes: 'hi' }];
             const resp = await capClient.streamResponse(createReadableJsonResponse(JSON.stringify(chatPay), {}, 2048), { mode: 'CHAT_LOAD', coldThresholdBytes: 4096, keepLastMessages: 1, chatKey: `Cap::c${c}` });
             await resp.text();
         }
@@ -1027,6 +1037,7 @@ async function runIndexSubtest(subMode) {
             user_name: 'U',
             chat_metadata: {
                 custom_plugin_state: { pad: 'C'.repeat(6000) },
+                world_backstage_v1: { schemaVersion: 14, pad: 'W'.repeat(6000) },
                 multiverse_hypervisor: { state: 'M'.repeat(4 * 1024 * 1024 + 8192) },
             },
         },
@@ -1034,6 +1045,9 @@ async function runIndexSubtest(subMode) {
             name: 'IdxHero',
             mes: i === 17 ? 'Literal __st_rust_stripped and __ST_RUST_STRIPPED__ and __st_rust_vault_ref in chat' : `msg ${i + 1}`,
             variables: { turn: i + 1, blob: 'V'.repeat(5000) },
+            extra: {
+                world_backstage_v1: { turn: i + 1, blob: 'W'.repeat(5000) },
+            },
         })),
     ];
 
@@ -1139,17 +1153,20 @@ async function runIndexSubtest(subMode) {
             body: JSON.stringify({ ch_name: 'IdxHero', file_name: 'c1' }),
         });
         const chatOut = await chatResp.json();
-        assert.strictEqual(chatOut[0].chat_metadata.custom_plugin_state.__st_rust_vault_ref, undefined, 'Line 0 field <= 4 MiB must stay warm');
+        assert.strictEqual(chatOut[0].chat_metadata.custom_plugin_state.__st_rust_vault_ref, undefined, 'D37: non-allowlisted Line 0 key must remain verbatim');
+        assert.strictEqual(chatOut[0].chat_metadata.world_backstage_v1.__st_rust_vault_ref, undefined, 'Line 0 world_backstage_v1 <= 4 MiB must stay warm');
         assert(chatOut[0].chat_metadata.multiverse_hypervisor.__st_rust_vault_ref, 'Line 0 field > 4 MiB must stay cold');
-        assert(chatOut[1].variables.__st_rust_vault_ref);
-        assert.strictEqual(chatOut[18].variables.__st_rust_vault_ref, undefined, 'Last tail msg must stay hydrated');
+        assert.strictEqual(chatOut[1].variables.__st_rust_vault_ref, undefined, 'D37: old message variables must NEVER be scrubbed');
+        assert(chatOut[1].extra.world_backstage_v1.__st_rust_vault_ref, 'D37: old message extra.world_backstage_v1 must offload to cold ref');
+        assert.strictEqual(chatOut[18].variables.__st_rust_vault_ref, undefined, 'Last tail msg variables preserved');
+        assert.strictEqual(chatOut[18].extra.world_backstage_v1.__st_rust_vault_ref, undefined, 'Last tail msg allowlisted extra.world_backstage_v1 must stay hydrated');
 
         if (subMode === 'index-pointer-prehydrate') {
             await idxMod.initExtension();
             stContext.chatMetadata = chatOut[0].chat_metadata;
             stContext.chat = chatOut.slice(1);
             // chatOut[1] is now index 0 of stContext.chat (older than last 15!)
-            assert(stContext.chat[0].variables.__st_rust_vault_ref, 'Old message 0 variables must begin as cold vault ref');
+            assert(stContext.chat[0].extra.world_backstage_v1.__st_rust_vault_ref, 'Old message 0 extra.world_backstage_v1 must begin as cold vault ref');
             const mesNode = { getAttribute: (k) => (k === 'mesid' ? '0' : null) };
             const editBtnTarget = {
                 closest: (sel) => {
@@ -1163,11 +1180,11 @@ async function runIndexSubtest(subMode) {
             for (const fn of pdHandlers) {
                 fn({ target: editBtnTarget });
             }
-            for (let t = 0; t < 20 && stContext.chat[0].variables.__st_rust_vault_ref; t++) {
+            for (let t = 0; t < 20 && stContext.chat[0].extra.world_backstage_v1.__st_rust_vault_ref; t++) {
                 await new Promise((r) => setTimeout(r, 15));
             }
-            assert.strictEqual(stContext.chat[0].variables.__st_rust_vault_ref, undefined, 'Old message (< last 15) MUST hydrate on .mes_edit pointerdown');
-            assert.strictEqual(stContext.chat[0].variables.turn, origChat[1].variables.turn);
+            assert.strictEqual(stContext.chat[0].extra.world_backstage_v1.__st_rust_vault_ref, undefined, 'Old message (< last 15) extra.world_backstage_v1 MUST hydrate on .mes_edit pointerdown');
+            assert.strictEqual(stContext.chat[0].extra.world_backstage_v1.turn, origChat[1].extra.world_backstage_v1.turn);
             await idxMod.vaultClient.shutdown();
             return;
         }

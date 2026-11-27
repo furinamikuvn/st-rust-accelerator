@@ -534,7 +534,7 @@ async function runTests() {
     {
         assert(fs.existsSync(TEYVAT_PATH), `Real chat required at ${TEYVAT_PATH}`);
         const origLines = fs.readFileSync(TEYVAT_PATH, 'utf8').split(/\r?\n/).filter(Boolean).map(JSON.parse);
-        // Ensure real >4KB variables from active Genshin chat exist on Line 0 for warm-read audit
+        // Ensure real >4KB variables + allowlisted world_backstage_v1 exist on Line 0 for D37 & warm-read audit
         if (!origLines[0].chat_metadata) origLines[0].chat_metadata = {};
         if (!origLines[0].chat_metadata.variables || JSON.stringify(origLines[0].chat_metadata.variables).length < 4096) {
             const gLines = GENSHIN_FIX.chatPath && fs.existsSync(GENSHIN_FIX.chatPath)
@@ -546,7 +546,11 @@ async function runTests() {
                     ? gVars
                     : { warmCheck: 'X'.repeat(8192), quest: 'Archon_Chapter' };
         }
+        if (!origLines[0].chat_metadata.world_backstage_v1 || JSON.stringify(origLines[0].chat_metadata.world_backstage_v1).length < 4096) {
+            origLines[0].chat_metadata.world_backstage_v1 = { schemaVersion: 14, warmState: 'W'.repeat(6144) };
+        }
         const origHeaderVars = origLines[0].chat_metadata.variables;
+        const origWbV1 = origLines[0].chat_metadata.world_backstage_v1;
         const origMvhKeys = Object.keys(origLines[0].chat_metadata.multiverse_hypervisor || {});
         const rawTeyvatJson = JSON.stringify(origLines);
 
@@ -579,23 +583,31 @@ async function runTests() {
         const chatInRam = await scrubbedResp.json();
         guard.markStrippedChat(chatKey);
 
-        // 1. Verify raw post-CHAT_LOAD shape before warm-read hydration
+        // 1. Verify raw post-CHAT_LOAD shape under D37 before warm-read hydration
         const rawMvhRef = extractVaultRefHex(chatInRam[0].chat_metadata.multiverse_hypervisor);
+        const rawWbRef = extractVaultRefHex(chatInRam[0].chat_metadata.world_backstage_v1);
         const rawVarRef = extractVaultRefHex(chatInRam[0].chat_metadata.variables);
         assert(rawMvhRef, 'Teyvat3 multiverse_hypervisor (44 MB) must be stripped to __st_rust_vault_ref in RAM');
-        assert(rawVarRef, 'Teyvat3 chat_metadata.variables (599 KB) is initially __st_rust_vault_ref after stream');
-
-        // 2. Auto-warm lightweight chat_metadata.variables (<= 2 MiB) while leaving 44 MB MVH cold!
-        const warmRes = await guard.hydrateWarmChatVariables(chatInRam, chatKey);
-        assert.strictEqual(warmRes.warmed, true, 'chat_metadata.variables (<2 MiB) must auto-warm');
+        assert(rawWbRef, 'Allowlisted chat_metadata.world_backstage_v1 starts as __st_rust_vault_ref after stream');
+        assert.strictEqual(rawVarRef, null, 'D37: Teyvat3 chat_metadata.variables must NEVER be stripped');
         assert.deepStrictEqual(
             chatInRam[0].chat_metadata.variables,
             origHeaderVars,
-            'Warm chat_metadata.variables must match original Teyvat3 variables 1:1 for synchronous getVariables()'
+            'D37: chat_metadata.variables must match original Teyvat3 variables 1:1 immediately on load'
+        );
+
+        // 2. Auto-warm allowlisted <= 4 MiB world_backstage_v1 while leaving 44 MB MVH cold!
+        const warmRes = await guard.hydrateWarmChatVariables(chatInRam, chatKey);
+        assert.strictEqual(warmRes.warmed, true, 'Allowlisted world_backstage_v1 (<= 4 MiB) must auto-warm');
+        assert.strictEqual(warmRes.worldBackstageHydrated, true);
+        assert.deepStrictEqual(
+            chatInRam[0].chat_metadata.world_backstage_v1,
+            origWbV1,
+            'Warm chat_metadata.world_backstage_v1 must match original 1:1'
         );
         assert(
             extractVaultRefHex(chatInRam[0].chat_metadata.multiverse_hypervisor),
-            '44 MB multiverse_hypervisor must remain cold in Vault after lightweight variable warm-up'
+            '44 MB multiverse_hypervisor must remain cold in Vault after lightweight warm-up'
         );
 
         // 3. Test MVH on-demand async field hydration
@@ -785,7 +797,7 @@ async function runTests() {
         await vaultClient.shutdown();
         console.log(
             `[PASS] Test 4: Real Teyvat3 (${(rawTeyvatJson.length / (1024 * 1024)).toFixed(2)} MB) cold-read audit — ` +
-            `variables auto-warmed (${(warmRes.bytes / 1024).toFixed(1)} KB), _bind._getVariables/_getAllVariables & MVH CHAT_CHANGED hardened`
+            `world_backstage_v1 auto-warmed (${(warmRes.bytes / 1024).toFixed(1)} KB), variables preserved verbatim, _bind._getVariables/_getAllVariables & MVH CHAT_CHANGED hardened`
         );
     }
 

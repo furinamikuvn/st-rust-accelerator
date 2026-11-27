@@ -1572,7 +1572,7 @@ async function warmActiveChatColdReads() {
         if (line0Meta && ctx.chatMetadata !== line0Meta) {
             const fieldsToSync = Array.isArray(res.hydratedFields) && res.hydratedFields.length > 0
                 ? res.hydratedFields
-                : ['variables', 'world_backstage_v1', 'sheets', ...(res.mvhHydrated ? ['multiverse_hypervisor'] : [])];
+                : ['world_backstage', 'world_backstage_v1', 'variables', 'sheets', ...(res.mvhHydrated ? ['multiverse_hypervisor'] : [])];
             for (const fk of fieldsToSync) {
                 if (!extractVaultRefHex(line0Meta[fk]) && line0Meta[fk] !== undefined) {
                     ctx.chatMetadata[fk] = line0Meta[fk];
@@ -1597,14 +1597,32 @@ async function prehydrateGenerationContext() {
         : (ctx && ctx.chatMetadata ? [{ chat_metadata: ctx.chatMetadata }] : null);
     if (!targetChat) return { hydratedMessages: 0, hydratedFields: 0, bytes: 0 };
 
-    const chatKey = rehydrationGuard.latestChatKey || '';
+    const chatKey = rehydrationGuard.latestChatKey || resolveActiveChatKeyAndAvatar(ctx).chatKey || '';
     const isMvhActive = typeof window !== 'undefined' && Boolean(window.MultiverseHypervisor);
-    return rehydrationGuard.prehydrateGenerationMessages(targetChat, chatKey, {
+    const res = await rehydrationGuard.prehydrateGenerationMessages(targetChat, chatKey, {
+        chatMetadata: ctx && ctx.chatMetadata ? ctx.chatMetadata : undefined,
         maxFieldBytes: 4 * 1024 * 1024,
         maxTotalBytes: 8 * 1024 * 1024,
         lookbackMessages: 32,
         hydrateMultiverseHypervisor: isMvhActive,
     });
+
+    if (ctx && ctx.chatMetadata) {
+        const line0Meta = targetChat[0] && targetChat[0].chat_metadata;
+        if (line0Meta && ctx.chatMetadata !== line0Meta) {
+            for (const fk of Object.keys(line0Meta)) {
+                if (extractVaultRefHex(ctx.chatMetadata[fk]) && !extractVaultRefHex(line0Meta[fk]) && line0Meta[fk] !== undefined) {
+                    ctx.chatMetadata[fk] = line0Meta[fk];
+                }
+            }
+        }
+        for (const fk of Object.keys(ctx.chatMetadata)) {
+            if (!extractVaultRefHex(ctx.chatMetadata[fk])) continue;
+            const cap = fk === 'multiverse_hypervisor' && isMvhActive ? 64 * 1024 * 1024 : 4 * 1024 * 1024;
+            await rehydrationGuard.hydrateColdField(ctx.chatMetadata, fk, chatKey, { maxBytes: cap });
+        }
+    }
+    return res;
 }
 
 function resolveMessageIndexForOption(activeChat, rawMsgId) {
@@ -1892,6 +1910,8 @@ function installEventSourceHooks(explicitEv = null) {
         const chatLoadedEvent = (ctx && ctx.eventTypes && ctx.eventTypes.CHAT_LOADED) || 'chatLoaded';
         const charEditorEvent = (ctx && ctx.eventTypes && ctx.eventTypes.CHARACTER_EDITOR_OPENED) || 'character_editor_opened';
         const generationStartedEvent = (ctx && ctx.eventTypes && ctx.eventTypes.GENERATION_STARTED) || 'generation_started';
+        const generationAfterCommandsEvent = (ctx && ctx.eventTypes && ctx.eventTypes.GENERATION_AFTER_COMMANDS) || 'GENERATION_AFTER_COMMANDS';
+        const chatCompletionPromptReadyEvent = (ctx && ctx.eventTypes && ctx.eventTypes.CHAT_COMPLETION_PROMPT_READY) || 'chat_completion_prompt_ready';
 
         subscribeFirst(wiLoadedEvent, async (payload) => {
             await ensureCurrentSelectionHydrated();
@@ -1905,6 +1925,14 @@ function installEventSourceHooks(explicitEv = null) {
         });
 
         subscribeFirst(generationStartedEvent, async () => {
+            await prehydrateGenerationContext().catch(() => false);
+        });
+
+        subscribeFirst(generationAfterCommandsEvent, async () => {
+            await prehydrateGenerationContext().catch(() => false);
+        });
+
+        subscribeFirst(chatCompletionPromptReadyEvent, async () => {
             await prehydrateGenerationContext().catch(() => false);
         });
 
@@ -2099,6 +2127,7 @@ async function initExtension() {
                 ensureGroupMembersHydrated,
                 ensureCurrentSelectionHydrated,
                 warmActiveChatColdReads,
+                prehydrateGenerationContext,
                 enforceSingleActiveChatHeap,
                 installExtensionReadHooks,
                 installEventSourceHooks,
@@ -2227,6 +2256,7 @@ export {
     CssCompositorGuard,
     CanvasThrottler,
     warmActiveChatColdReads,
+    prehydrateGenerationContext,
     installExtensionReadHooks,
     probeDualGearStatus,
     getDualGearState,

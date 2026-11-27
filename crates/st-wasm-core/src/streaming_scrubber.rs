@@ -4,10 +4,10 @@
 
 use crate::constants::{
     SCRUB_FLAG_CAPTURE_BLOBS, SCRUB_FLAG_CHAR_COLD_SUBTREES, SCRUB_FLAG_CHAR_JSON_DATA,
-    SCRUB_FLAG_CHAT_COLD_META, SCRUB_FLAG_CHAT_COLD_MSG_BLOAT, SCRUB_FLAG_CHAT_FORCE_VARS,
-    SCRUB_FLAG_COMPUTE_BLAKE3, SCRUB_MODE_CHAR_LIST, SCRUB_MODE_CHAT_LOAD, STEP_BLOB_READY,
-    STEP_DONE, STEP_ERROR, STEP_NEED_FLUSH, STEP_NEED_INPUT, WASM_BLOB_BUF_BYTES,
-    WASM_OUT_BUF_BYTES, WASM_PROBE_BUF_BYTES,
+    SCRUB_FLAG_CHAT_COLD_META, SCRUB_FLAG_CHAT_COLD_MSG_BLOAT, SCRUB_FLAG_COMPUTE_BLAKE3,
+    SCRUB_MODE_CHAR_LIST, SCRUB_MODE_CHAT_LOAD, STEP_BLOB_READY, STEP_DONE, STEP_ERROR,
+    STEP_NEED_FLUSH, STEP_NEED_INPUT, WASM_BLOB_BUF_BYTES, WASM_OUT_BUF_BYTES,
+    WASM_PROBE_BUF_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh64::Xxh64;
@@ -163,8 +163,6 @@ pub struct StreamingScrubberState {
     mode: u8,
     scrub_flags: u32,
     cold_threshold_bytes: usize,
-    keep_last_messages: u32,
-    expected_total_messages: u32,
 
     sub_phase: SubPhase,
     in_pos: usize,
@@ -240,8 +238,6 @@ impl StreamingScrubberState {
             mode: SCRUB_MODE_CHAR_LIST,
             scrub_flags: SCRUB_FLAG_CHAR_JSON_DATA,
             cold_threshold_bytes: 0,
-            keep_last_messages: 5,
-            expected_total_messages: 0,
             sub_phase: SubPhase::Idle,
             in_pos: 0,
             in_end: 0,
@@ -300,8 +296,8 @@ impl StreamingScrubberState {
         mode: u8,
         scrub_flags: u32,
         cold_threshold_bytes: u32,
-        keep_last_messages: u32,
-        expected_total_messages: u32,
+        _keep_last_messages: u32,
+        _expected_total_messages: u32,
     ) -> Result<(), String> {
         if mode != SCRUB_MODE_CHAR_LIST && mode != SCRUB_MODE_CHAT_LOAD {
             return Err(format!("Unsupported scrub mode: {}", mode));
@@ -309,8 +305,6 @@ impl StreamingScrubberState {
         self.mode = mode;
         self.scrub_flags = scrub_flags;
         self.cold_threshold_bytes = (cold_threshold_bytes as usize).min(WASM_PROBE_BUF_BYTES);
-        self.keep_last_messages = keep_last_messages;
-        self.expected_total_messages = expected_total_messages;
 
         self.sub_phase = SubPhase::Structural;
         self.in_pos = 0;
@@ -418,7 +412,6 @@ impl StreamingScrubberState {
                     format!("extra.{}", key_name)
                 }
             }
-            "reasoning" => "extra.reasoning".to_string(),
             other => other.to_string(),
         }
     }
@@ -924,7 +917,7 @@ impl StreamingScrubberState {
 
         // Check strip candidacy ONLY on object properties matching role & flags
         if parent.kind == ContainerKind::Object {
-            if let Some((replace_mode, threshold)) = self.classify_strip_target(parent.role, parent.matched_key, b, root_elem_idx) {
+            if let Some((replace_mode, threshold)) = self.classify_strip_target(parent.role, parent.matched_key, b) {
                 self.begin_probe_candidate(b, replace_mode, threshold, root_elem_idx, probe_buf);
                 return true;
             }
@@ -1005,7 +998,6 @@ impl StreamingScrubberState {
         role: Role,
         key: KeyTag,
         first_byte: u8,
-        root_elem_idx: u32,
     ) -> Option<(ReplaceMode, usize)> {
         if self.mode == SCRUB_MODE_CHAR_LIST {
             if role == Role::CharObject && key == KeyTag::JsonData {
@@ -1032,7 +1024,10 @@ impl StreamingScrubberState {
             return None;
         }
 
-        // MODE_CHAT_LOAD
+        // MODE_CHAT_LOAD — D37 Strict Allowlist:
+        //   Role::ChatMetadata: ONLY multiverse_hypervisor, world_backstage, world_backstage_v1
+        //   Role::ChatExtra: ONLY world_backstage, world_backstage_v1
+        // Never strip Variables, Swipes, Reasoning, sheets, or arbitrary KeyTag::Other.
         if !matches!(first_byte, b'{' | b'[' | b'"') {
             return None;
         }
@@ -1043,36 +1038,23 @@ impl StreamingScrubberState {
         };
 
         if role == Role::ChatMetadata && (self.scrub_flags & SCRUB_FLAG_CHAT_COLD_META) != 0 {
-            if matches!(
-                key,
+            return match key {
                 KeyTag::MultiverseHypervisor
-                    | KeyTag::WorldBackstage
-                    | KeyTag::WorldBackstageV1
-                    | KeyTag::Variables
-                    | KeyTag::Other
-            ) {
-                return Some((ReplaceMode::VaultRef, threshold));
-            }
+                | KeyTag::WorldBackstage
+                | KeyTag::WorldBackstageV1 => Some((ReplaceMode::VaultRef, threshold)),
+                KeyTag::Variables | KeyTag::Swipes | KeyTag::Reasoning | KeyTag::Other => None,
+                _ => None,
+            };
         }
 
-        if (self.scrub_flags & SCRUB_FLAG_CHAT_COLD_MSG_BLOAT) != 0 {
-            if role == Role::ChatExtra
-                && matches!(
-                    key,
-                    KeyTag::WorldBackstage | KeyTag::WorldBackstageV1 | KeyTag::Reasoning
-                )
-            {
-                return Some((ReplaceMode::VaultRef, threshold));
-            }
-            if role == Role::ChatMessage && matches!(key, KeyTag::Variables | KeyTag::Swipes) {
-                let tail_protected = self.expected_total_messages > 0
-                    && root_elem_idx >= self.expected_total_messages.saturating_sub(self.keep_last_messages);
-                let allowed_without_total =
-                    self.expected_total_messages == 0 && (self.scrub_flags & SCRUB_FLAG_CHAT_FORCE_VARS) != 0;
-                if !tail_protected && (self.expected_total_messages > 0 || allowed_without_total) {
-                    return Some((ReplaceMode::VaultRef, threshold));
+        if role == Role::ChatExtra && (self.scrub_flags & SCRUB_FLAG_CHAT_COLD_MSG_BLOAT) != 0 {
+            return match key {
+                KeyTag::WorldBackstage | KeyTag::WorldBackstageV1 => {
+                    Some((ReplaceMode::VaultRef, threshold))
                 }
-            }
+                KeyTag::Variables | KeyTag::Swipes | KeyTag::Reasoning | KeyTag::Other => None,
+                _ => None,
+            };
         }
 
         None
@@ -1543,5 +1525,287 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::{SCRUB_FLAG_CHAT_FORCE_VARS, WASM_IN_BUF_BYTES};
+
+    fn run_scrubber_stream(
+        input: &[u8],
+        mode: u8,
+        scrub_flags: u32,
+        cold_threshold_bytes: u32,
+        keep_last_messages: u32,
+        expected_total_messages: u32,
+        chunk_size: usize,
+    ) -> (Vec<u8>, Vec<(ScrubBlobMeta, Vec<u8>)>, ScrubStats) {
+        let mut scrubber = StreamingScrubberState::new();
+        scrubber
+            .begin(
+                mode,
+                scrub_flags,
+                cold_threshold_bytes,
+                keep_last_messages,
+                expected_total_messages,
+            )
+            .expect("begin must succeed");
+
+        let mut in_buf = vec![0u8; WASM_IN_BUF_BYTES];
+        let mut out_buf = vec![0u8; WASM_OUT_BUF_BYTES];
+        let mut blob_buf = vec![0u8; WASM_BLOB_BUF_BYTES];
+        let mut probe_buf = vec![0u8; WASM_PROBE_BUF_BYTES];
+
+        let mut out_all = Vec::new();
+        let mut blobs: Vec<(ScrubBlobMeta, Vec<u8>)> = Vec::new();
+        let mut active_blob_chunks: Vec<u8> = Vec::new();
+
+        for chunk in input.chunks(chunk_size.min(WASM_IN_BUF_BYTES)) {
+            in_buf[..chunk.len()].copy_from_slice(chunk);
+            scrubber.feed_begin(chunk.len()).expect("feed_begin must succeed");
+            loop {
+                let rc = scrubber.step(&in_buf, &mut out_buf, &mut blob_buf, &mut probe_buf);
+                let out_n = scrubber.out_len();
+                if out_n > 0 {
+                    out_all.extend_from_slice(&out_buf[..out_n]);
+                }
+                let blob_n = scrubber.blob_len();
+                if blob_n > 0 {
+                    active_blob_chunks.extend_from_slice(&blob_buf[..blob_n]);
+                }
+                match rc {
+                    STEP_NEED_INPUT => break,
+                    STEP_NEED_FLUSH => continue,
+                    STEP_BLOB_READY => {
+                        let meta = scrubber.get_blob_meta();
+                        if meta.is_complete {
+                            blobs.push((meta, std::mem::take(&mut active_blob_chunks)));
+                        }
+                    }
+                    STEP_DONE => break,
+                    STEP_ERROR => panic!("scrubber error: {}", scrubber.last_error()),
+                    other => panic!("unexpected step code: {}", other),
+                }
+            }
+        }
+
+        loop {
+            let rc = scrubber.finish(&mut out_buf, &mut blob_buf, &mut probe_buf);
+            let out_n = scrubber.out_len();
+            if out_n > 0 {
+                out_all.extend_from_slice(&out_buf[..out_n]);
+            }
+            match rc {
+                STEP_DONE => break,
+                STEP_NEED_FLUSH => continue,
+                STEP_ERROR => panic!("finish error: {}", scrubber.last_error()),
+                other => panic!("unexpected finish code: {}", other),
+            }
+        }
+
+        (out_all, blobs, scrubber.get_stats())
+    }
+
+    #[test]
+    fn test_d37_strict_allowlist_preserves_vars_swipes_reasoning_sheets_at_0_and_20() {
+        let large_vars_arr = serde_json::json!([
+            {
+                "hp": 100,
+                "mora": 99999,
+                "inventory": "V".repeat(38 * 1024),
+                "nested": { "quest": "Archon", "tag": "Tiếng Việt 🌸" }
+            }
+        ]);
+        let large_swipes_arr = serde_json::json!([
+            format!("Swipe 0: {}", "S".repeat(18 * 1024)),
+            format!("Swipe 1: {}", "T".repeat(18 * 1024))
+        ]);
+        let large_reasoning_str = format!("Reasoning chain 🌸: {}", "R".repeat(36 * 1024));
+        let large_meta_vars = serde_json::json!({
+            "global_flag": true,
+            "big_payload": "M".repeat(36 * 1024)
+        });
+        let large_sheets_arr = serde_json::json!([
+            { "uid": "sheet_1", "name": "Inventory", "rows": "H".repeat(36 * 1024) }
+        ]);
+        let large_other_meta = serde_json::json!({
+            "custom_ext_key": "K".repeat(36 * 1024)
+        });
+
+        let mvh_meta = serde_json::json!({ "slots": { "a": "A".repeat(40 * 1024) } });
+        let wb_v1_meta = serde_json::json!({ "schemaVersion": 14, "pad": "W".repeat(40 * 1024) });
+        let wb_legacy_meta = serde_json::json!({ "turn": 0, "pad": "L".repeat(40 * 1024) });
+        let wb_v1_extra_20 = serde_json::json!({ "turn": 20, "state": "B".repeat(40 * 1024) });
+        let wb_legacy_extra_20 = serde_json::json!({ "turn": 20, "legacy": "C".repeat(40 * 1024) });
+        let non_allowlisted_mvh_extra_20 = serde_json::json!({ "should_stay": "M".repeat(36 * 1024) });
+        let non_allowlisted_other_extra_20 = serde_json::json!({ "custom_extra": "O".repeat(36 * 1024) });
+
+        let mut chat = Vec::with_capacity(21);
+        chat.push(serde_json::json!({
+            "user_name": "Sensei",
+            "character_name": "Tawa",
+            "variables": large_vars_arr,
+            "swipes": large_swipes_arr,
+            "extra": {
+                "reasoning": large_reasoning_str
+            },
+            "chat_metadata": {
+                "variables": large_meta_vars,
+                "sheets": large_sheets_arr,
+                "custom_other": large_other_meta,
+                "multiverse_hypervisor": mvh_meta,
+                "world_backstage_v1": wb_v1_meta,
+                "world_backstage": wb_legacy_meta
+            }
+        }));
+
+        for i in 1..20 {
+            chat.push(serde_json::json!({
+                "name": "Tawa",
+                "mes": format!("Turn {}", i),
+                "variables": [{ "turn": i, "pad": "P".repeat(6 * 1024) }]
+            }));
+        }
+
+        chat.push(serde_json::json!({
+            "name": "Tawa",
+            "mes": "Turn 20",
+            "variables": large_vars_arr,
+            "swipes": large_swipes_arr,
+            "extra": {
+                "reasoning": large_reasoning_str,
+                "multiverse_hypervisor": non_allowlisted_mvh_extra_20,
+                "custom_other": non_allowlisted_other_extra_20,
+                "world_backstage_v1": wb_v1_extra_20,
+                "world_backstage": wb_legacy_extra_20
+            }
+        }));
+
+        let input_bytes = serde_json::to_vec(&chat).expect("serialize chat");
+        let flags = SCRUB_FLAG_CHAT_COLD_META
+            | SCRUB_FLAG_CHAT_COLD_MSG_BLOAT
+            | SCRUB_FLAG_CHAT_FORCE_VARS
+            | SCRUB_FLAG_CAPTURE_BLOBS
+            | SCRUB_FLAG_COMPUTE_BLAKE3;
+
+        let (out_bytes, blobs, stats) =
+            run_scrubber_stream(&input_bytes, SCRUB_MODE_CHAT_LOAD, flags, 4096, 15, 21, 137);
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out_bytes).expect("scrubbed chat must remain valid JSON");
+        let arr = parsed.as_array().expect("root array");
+        assert_eq!(arr.len(), 21);
+
+        // chat[0] non-allowlisted fields >= 35 KiB preserved verbatim
+        assert_eq!(arr[0]["chat_metadata"]["variables"], large_meta_vars);
+        assert_eq!(arr[0]["chat_metadata"]["sheets"], large_sheets_arr);
+        assert_eq!(arr[0]["chat_metadata"]["custom_other"], large_other_meta);
+        assert_eq!(arr[0]["variables"], large_vars_arr);
+        assert_eq!(arr[0]["swipes"], large_swipes_arr);
+        assert_eq!(arr[0]["extra"]["reasoning"], serde_json::Value::String(large_reasoning_str.clone()));
+
+        // chat[0] allowlisted fields ARE cold-scrubbed into { "__st_rust_vault_ref": "<hex>" }
+        for key in ["multiverse_hypervisor", "world_backstage_v1", "world_backstage"] {
+            let ref_hex = arr[0]["chat_metadata"][key]["__st_rust_vault_ref"]
+                .as_str()
+                .expect("allowlisted chat_metadata field must become __st_rust_vault_ref");
+            assert_eq!(ref_hex.len(), 16);
+        }
+
+        // chat[1] & chat[20] non-allowlisted fields >= 35 KiB preserved verbatim
+        assert_eq!(arr[1]["variables"], chat[1]["variables"]);
+        assert_eq!(arr[20]["variables"], large_vars_arr);
+        assert_eq!(arr[20]["swipes"], large_swipes_arr);
+        assert_eq!(arr[20]["extra"]["reasoning"], serde_json::Value::String(large_reasoning_str));
+        assert_eq!(arr[20]["extra"]["multiverse_hypervisor"], non_allowlisted_mvh_extra_20);
+        assert_eq!(arr[20]["extra"]["custom_other"], non_allowlisted_other_extra_20);
+
+        // chat[20].extra allowlisted world_backstage* fields ARE cold-scrubbed
+        let ref_wb_v1_20 = arr[20]["extra"]["world_backstage_v1"]["__st_rust_vault_ref"]
+            .as_str()
+            .expect("extra.world_backstage_v1 must become __st_rust_vault_ref");
+        let ref_wb_20 = arr[20]["extra"]["world_backstage"]["__st_rust_vault_ref"]
+            .as_str()
+            .expect("extra.world_backstage must become __st_rust_vault_ref");
+        assert_eq!(ref_wb_v1_20.len(), 16);
+        assert_eq!(ref_wb_20.len(), 16);
+
+        assert_eq!(stats.stripped_blobs, 5);
+        assert_eq!(blobs.len(), 5);
+        let paths: Vec<&str> = blobs.iter().map(|(m, _)| m.field_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "chat_metadata.multiverse_hypervisor",
+                "chat_metadata.world_backstage",
+                "chat_metadata.world_backstage_v1",
+                "extra.world_backstage",
+                "extra.world_backstage_v1",
+            ]
+        );
+        let (_, extra_20_bytes) = blobs
+            .iter()
+            .find(|(m, _)| m.field_path == "extra.world_backstage_v1")
+            .expect("extra.world_backstage_v1 blob must exist");
+        let restored_extra_20: serde_json::Value =
+            serde_json::from_slice(extra_20_bytes).expect("extra.world_backstage_v1 blob valid json");
+        assert_eq!(restored_extra_20, wb_v1_extra_20);
+    }
+
+    #[test]
+    fn test_mode_char_list_scrubbing_preserved() {
+        let inner_json = serde_json::json!({
+            "spec": "chara_card_v2",
+            "data": { "name": "HuTao 🌸", "bio": "B".repeat(2048) }
+        })
+        .to_string();
+        let book = serde_json::json!({
+            "entries": [{ "uid": 1, "content": "Lore ".repeat(600) }]
+        });
+        let helper = serde_json::json!({
+            "scripts": [{ "id": "s1", "code": "console.log(1);".repeat(200) }]
+        });
+        let regex_scripts = serde_json::json!([
+            { "id": "r1", "findRegex": "/abc/g", "replaceString": "R".repeat(3000) }
+        ]);
+        let chars = serde_json::json!([
+            {
+                "name": "HuTao 🌸",
+                "avatar": "hutao.png",
+                "json_data": inner_json,
+                "data": {
+                    "name": "HuTao 🌸",
+                    "character_book": book,
+                    "extensions": {
+                        "tavern_helper": helper,
+                        "regex_scripts": regex_scripts
+                    }
+                }
+            }
+        ]);
+
+        let input_bytes = serde_json::to_vec(&chars).expect("serialize chars");
+        let flags = SCRUB_FLAG_CHAR_JSON_DATA
+            | SCRUB_FLAG_CHAR_COLD_SUBTREES
+            | SCRUB_FLAG_CAPTURE_BLOBS;
+        let (out_bytes, blobs, stats) =
+            run_scrubber_stream(&input_bytes, SCRUB_MODE_CHAR_LIST, flags, 512, 0, 0, 137);
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out_bytes).expect("scrubbed char list valid JSON");
+        assert_eq!(parsed[0]["json_data"], "");
+        assert_eq!(parsed[0]["__st_rust_stripped"], true);
+        assert_eq!(parsed[0]["data"]["character_book"], "__ST_RUST_STRIPPED__");
+        assert_eq!(parsed[0]["data"]["extensions"]["tavern_helper"], "__ST_RUST_STRIPPED__");
+        assert_eq!(parsed[0]["data"]["extensions"]["regex_scripts"], "__ST_RUST_STRIPPED__");
+        assert_eq!(stats.stripped_blobs, 4);
+        assert_eq!(blobs.len(), 4);
+        let (_, json_data_bytes) = blobs
+            .iter()
+            .find(|(m, _)| m.field_path == "json_data")
+            .expect("json_data blob must exist");
+        assert_eq!(String::from_utf8(json_data_bytes.clone()).unwrap(), inner_json);
     }
 }
