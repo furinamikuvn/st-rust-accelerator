@@ -1,7 +1,8 @@
 /**
  * DOM Virtual Scroller for SillyTavern Chat Container.
  * Restricts active rendered DOM elements to a 15-20 message window inside the viewport.
- * Reduces style recalculation times from ~70ms to <1.5ms per frame during message streaming and scrolling.
+ * Uses ResizeObserver + dynamic running height average + Scroll Anchoring (D33)
+ * and subscribes to UnifiedChatObserver to eliminate layout thrashing & reflows.
  */
 
 function debugLog(message, ...args) {
@@ -27,14 +28,25 @@ class VirtualScroller {
         this.maxVisibleItems = options.maxVisibleItems || 18;
         this.bufferRatio = options.bufferRatio || 1.2;
         this.estimatedItemHeight = options.estimatedItemHeight || 120;
-        
+        this.dynamicEstimatedHeight = this.estimatedItemHeight;
+        this.unifiedObserver = options.unifiedObserver || null;
+        this.unifiedUnsubscribe = null;
+
         this.heightCache = new Map();
+        this.measuredHeightSum = 0;
+        this.measuredHeightCount = 0;
         this.messageNodes = new Map();
         this.detachedNodes = new Set();
+        this.observedMesNodes = new WeakSet();
         this.totalMessages = 0;
 
         this.spacerTop = null;
         this.spacerBottom = null;
+
+        this.resizeObserver = null;
+        this.observer = null;
+        this.scrollHandler = null;
+        this.prevOverflowAnchor = null;
 
         this.isTicking = false;
         this.isEnabled = true;
@@ -43,6 +55,9 @@ class VirtualScroller {
         this.lastScrollTop = 0;
         this.visibleRange = { start: 0, end: 0 };
         this.protectedIframeCount = 0;
+        this.scrollAnchoringAdjustments = 0;
+        this.syncMeasureCalls = 0;
+        this._updateScheduled = false;
         this.onChatCleared = typeof options.onChatCleared === 'function' ? options.onChatCleared : null;
     }
 
@@ -91,15 +106,21 @@ class VirtualScroller {
      * MutationObserver records so Blink does not re-trigger `onDomMutated` on microtasks.
      */
     _runInternalMutation(fn) {
-        this.isInternalMutation = true;
-        try {
-            return fn();
-        } finally {
-            if (this.observer && typeof this.observer.takeRecords === 'function') {
-                this.observer.takeRecords();
+        const exec = () => {
+            this.isInternalMutation = true;
+            try {
+                return fn();
+            } finally {
+                if (this.observer && typeof this.observer.takeRecords === 'function') {
+                    this.observer.takeRecords();
+                }
+                this.isInternalMutation = false;
             }
-            this.isInternalMutation = false;
+        };
+        if (this.unifiedObserver && typeof this.unifiedObserver.suppressInternal === 'function') {
+            return this.unifiedObserver.suppressInternal(exec);
         }
+        return exec();
     }
 
     /**
@@ -219,8 +240,14 @@ class VirtualScroller {
             }
         }
 
+        for (const node of this.messageNodes.values()) {
+            this._unobserveMessageResize(node);
+        }
         this.messageNodes.clear();
         this.heightCache.clear();
+        this.measuredHeightSum = 0;
+        this.measuredHeightCount = 0;
+        this.dynamicEstimatedHeight = this.estimatedItemHeight;
         this.detachedNodes.clear();
         this.protectedIframeCount = 0;
         if (this.spacerTop) this.spacerTop.style.height = '0px';
@@ -263,15 +290,159 @@ class VirtualScroller {
         this.pendingBottomAnchor = existingMes.length === 0;
 
         this._ensureSpacers();
-        this.container.addEventListener('scroll', () => this.onScroll(), { passive: true });
+        if (this.container.style && this.prevOverflowAnchor === null) {
+            this.prevOverflowAnchor = this.container.style.overflowAnchor || '';
+            this.container.style.overflowAnchor = 'none';
+        }
+        this.scrollHandler = () => this.onScroll();
+        this.container.addEventListener('scroll', this.scrollHandler, { passive: true });
 
-        if (typeof MutationObserver !== 'undefined') {
+        if (typeof ResizeObserver !== 'undefined' && !this.resizeObserver) {
+            this.resizeObserver = new ResizeObserver((entries) => this._onResizeEntries(entries));
+        }
+
+        if (this.unifiedObserver && typeof this.unifiedObserver.subscribe === 'function') {
+            if (!this.unifiedUnsubscribe) {
+                this.unifiedUnsubscribe = this.unifiedObserver.subscribe('virtual-scroller', (batch) => {
+                    this.handleUnifiedBatch(batch);
+                });
+            }
+        } else if (typeof MutationObserver !== 'undefined') {
             this.observer = new MutationObserver((mutations) => this.onDomMutated(mutations));
             this.observer.observe(this.container, { childList: true, subtree: false });
         }
 
-        debugLog('DOM Virtual Scroller initialized (15-20 nodes window, 60 FPS target).');
+        debugLog('DOM Virtual Scroller initialized (ResizeObserver + Scroll Anchoring, 120Hz frame guard).');
         this.update();
+    }
+
+    handleUnifiedBatch(batch) {
+        if (this.isInternalMutation || !batch) return;
+        if (batch.chatCleared) {
+            this.onDomMutated([]);
+            return;
+        }
+        const added = Array.isArray(batch.addedMessages) ? batch.addedMessages : [];
+        const removed = Array.isArray(batch.removedMessages) ? batch.removedMessages : [];
+        if (added.length > 0 || removed.length > 0) {
+            this.onDomMutated([{
+                type: 'childList',
+                addedNodes: added,
+                removedNodes: removed,
+            }]);
+        }
+    }
+
+    _recordMeasuredHeight(mesId, newHeight) {
+        if (!Number.isFinite(newHeight) || newHeight <= 0) return undefined;
+        const prev = this.heightCache.get(mesId);
+        if (prev === undefined) {
+            this.measuredHeightCount++;
+            this.measuredHeightSum += newHeight;
+        } else {
+            this.measuredHeightSum += (newHeight - prev);
+        }
+        this.heightCache.set(mesId, newHeight);
+        if (this.measuredHeightCount > 0) {
+            this.dynamicEstimatedHeight = Math.max(
+                40,
+                Math.round(this.measuredHeightSum / this.measuredHeightCount)
+            );
+        }
+        return prev;
+    }
+
+    _observeMessageResize(node) {
+        if (!this.resizeObserver || !node || this.observedMesNodes.has(node)) return;
+        try {
+            this.resizeObserver.observe(node);
+            this.observedMesNodes.add(node);
+        } catch (_) {}
+    }
+
+    _unobserveMessageResize(node) {
+        if (!this.resizeObserver || !node || !this.observedMesNodes.has(node)) return;
+        try {
+            this.resizeObserver.unobserve(node);
+        } catch (_) {}
+        this.observedMesNodes.delete(node);
+    }
+
+    _scheduleAsyncUpdate() {
+        if (this._updateScheduled || !this.isEnabled) return;
+        this._updateScheduled = true;
+        const run = () => {
+            this._updateScheduled = false;
+            if (this.isEnabled) {
+                this.update();
+            }
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(run);
+        } else {
+            Promise.resolve().then(run);
+        }
+    }
+
+    _onResizeEntries(entries) {
+        if (!entries || entries.length === 0 || !this.container) return;
+
+        const scrollTop = this.container.scrollTop || 0;
+        const sortedMesIds = Array.from(this.messageNodes.keys()).sort((a, b) => a - b);
+        const itemTopById = new Map();
+        let accTop = 0;
+        for (let i = 0; i < sortedMesIds.length; i++) {
+            const id = sortedMesIds[i];
+            itemTopById.set(id, accTop);
+            accTop += this.heightCache.get(id) || this.dynamicEstimatedHeight;
+        }
+
+        let scrollTopDelta = 0;
+        let anyChanged = false;
+
+        for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            const target = entry && entry.target;
+            if (!target || typeof target.getAttribute !== 'function') continue;
+            const rawMes = target.getAttribute('mesid');
+            if (rawMes === null) continue;
+            const mesId = parseInt(rawMes, 10);
+            if (isNaN(mesId)) continue;
+
+            let newHeight = 0;
+            if (entry.borderBoxSize && entry.borderBoxSize.length > 0 && typeof entry.borderBoxSize[0].blockSize === 'number') {
+                newHeight = entry.borderBoxSize[0].blockSize;
+            } else if (entry.contentRect && typeof entry.contentRect.height === 'number') {
+                newHeight = entry.contentRect.height;
+            }
+            if (!Number.isFinite(newHeight) || newHeight <= 0) continue;
+
+            const prevEstimate = this.dynamicEstimatedHeight;
+            const prevHeight = this._recordMeasuredHeight(mesId, newHeight);
+            const baseHeight = prevHeight !== undefined ? prevHeight : prevEstimate;
+            const delta = newHeight - baseHeight;
+
+            if (delta !== 0) {
+                anyChanged = true;
+                const itemTop = itemTopById.get(mesId);
+                const isAboveViewport =
+                    (itemTop !== undefined && (itemTop + baseHeight <= scrollTop + 2 || itemTop < scrollTop)) ||
+                    (this.visibleRange && mesId < this.visibleRange.start);
+                if (!this.pendingBottomAnchor && scrollTop > 0 && isAboveViewport) {
+                    scrollTopDelta += delta;
+                }
+            }
+        }
+
+        if (scrollTopDelta !== 0 && !this.pendingBottomAnchor && this.container && (this.container.scrollTop || 0) > 0) {
+            this.container.scrollTop = Math.max(0, this.container.scrollTop + scrollTopDelta);
+            this.lastScrollTop = this.container.scrollTop;
+            this.scrollAnchoringAdjustments++;
+        }
+
+        if (anyChanged && this.isEnabled) {
+            this._scheduleAsyncUpdate();
+        }
     }
 
     /**
@@ -319,7 +490,13 @@ class VirtualScroller {
                         if (mesAttr !== null) {
                             const mesId = parseInt(mesAttr, 10);
                             if (!isNaN(mesId) && this.messageNodes.get(mesId) === removed) {
+                                this._unobserveMessageResize(removed);
                                 this.messageNodes.delete(mesId);
+                                const prev = this.heightCache.get(mesId);
+                                if (prev !== undefined) {
+                                    this.measuredHeightSum = Math.max(0, this.measuredHeightSum - prev);
+                                    this.measuredHeightCount = Math.max(0, this.measuredHeightCount - 1);
+                                }
                                 this.heightCache.delete(mesId);
                             }
                         }
@@ -368,17 +545,24 @@ class VirtualScroller {
     }
 
     /**
-     * Measures and caches height values of active message elements.
+     * Registers message elements for asynchronous `ResizeObserver` height tracking.
+     * Falls back to one-shot `getBoundingClientRect` only when `ResizeObserver` is unavailable (e.g. Node unit tests).
      */
     measureElements() {
         if (!this.container) return;
         const nodes = this.container.querySelectorAll('.mes');
         nodes.forEach(node => {
-            const mesId = parseInt(node.getAttribute('mesid'), 10);
-            if (!isNaN(mesId)) {
+            const rawMes = node && typeof node.getAttribute === 'function' ? node.getAttribute('mesid') : null;
+            const mesId = rawMes !== null ? parseInt(rawMes, 10) : NaN;
+            if (isNaN(mesId)) return;
+
+            if (this.resizeObserver) {
+                this._observeMessageResize(node);
+            } else if (!this.heightCache.has(mesId) && typeof node.getBoundingClientRect === 'function') {
+                this.syncMeasureCalls++;
                 const rect = node.getBoundingClientRect();
-                if (rect.height > 0) {
-                    this.heightCache.set(mesId, rect.height);
+                if (rect && rect.height > 0) {
+                    this._recordMeasuredHeight(mesId, rect.height);
                 }
             }
         });
@@ -397,7 +581,13 @@ class VirtualScroller {
         } else {
             for (const [mesId, trackedNode] of this.messageNodes.entries()) {
                 if (trackedNode.parentNode !== this.container && !this.detachedNodes.has(trackedNode)) {
+                    this._unobserveMessageResize(trackedNode);
                     this.messageNodes.delete(mesId);
+                    const prev = this.heightCache.get(mesId);
+                    if (prev !== undefined) {
+                        this.measuredHeightSum = Math.max(0, this.measuredHeightSum - prev);
+                        this.measuredHeightCount = Math.max(0, this.measuredHeightCount - 1);
+                    }
                     this.heightCache.delete(mesId);
                 }
             }
@@ -408,7 +598,13 @@ class VirtualScroller {
             if (!isNaN(mesId)) {
                 const prevNode = this.messageNodes.get(mesId);
                 if (prevNode && prevNode !== node) {
+                    this._unobserveMessageResize(prevNode);
                     this.detachedNodes.delete(prevNode);
+                    const prev = this.heightCache.get(mesId);
+                    if (prev !== undefined) {
+                        this.measuredHeightSum = Math.max(0, this.measuredHeightSum - prev);
+                        this.measuredHeightCount = Math.max(0, this.measuredHeightCount - 1);
+                    }
                     this.heightCache.delete(mesId);
                 }
                 this.messageNodes.set(mesId, node);
@@ -416,8 +612,13 @@ class VirtualScroller {
                 if (typeof node.removeAttribute === 'function') {
                     node.removeAttribute('data-st-virtual-detached');
                 }
-                const h = node.getBoundingClientRect().height;
-                if (h > 0) this.heightCache.set(mesId, h);
+                if (this.resizeObserver) {
+                    this._observeMessageResize(node);
+                } else if (!this.heightCache.has(mesId) && typeof node.getBoundingClientRect === 'function') {
+                    this.syncMeasureCalls++;
+                    const h = node.getBoundingClientRect().height;
+                    if (h > 0) this._recordMeasuredHeight(mesId, h);
+                }
             }
         });
     }
@@ -489,7 +690,7 @@ class VirtualScroller {
         const heights = new Array(totalCount);
         for (let i = 0; i < totalCount; i++) {
             const mesId = sortedMesIds[i];
-            const h = this.heightCache.get(mesId) || this.estimatedItemHeight;
+            const h = this.heightCache.get(mesId) || this.dynamicEstimatedHeight;
             heights[i] = h;
 
             const itemTop = accumulatedHeight;
@@ -546,8 +747,8 @@ class VirtualScroller {
             if (!node) continue;
             const isVisible = (i >= startIndex && i <= endIndex);
             if (!isVisible && !this.containsActiveIframe(node)) {
-                if (i < startIndex) topSpacerHeight += heights[i] || this.estimatedItemHeight;
-                else if (i > endIndex) bottomSpacerHeight += heights[i] || this.estimatedItemHeight;
+                if (i < startIndex) topSpacerHeight += heights[i] || this.dynamicEstimatedHeight;
+                else if (i > endIndex) bottomSpacerHeight += heights[i] || this.dynamicEstimatedHeight;
             }
         }
 
@@ -680,7 +881,35 @@ class VirtualScroller {
             visibleRange: this.visibleRange,
             protectedIframeCount: this.protectedIframeCount,
             isEnabled: this.isEnabled,
+            resizeObserverActive: Boolean(this.resizeObserver),
+            dynamicEstimatedHeight: this.dynamicEstimatedHeight,
+            scrollAnchoringAdjustments: this.scrollAnchoringAdjustments,
+            syncMeasureCalls: this.syncMeasureCalls,
         };
+    }
+
+    destroy() {
+        this.setEnabled(false);
+        if (this.resizeObserver) {
+            try { this.resizeObserver.disconnect(); } catch (_) {}
+            this.resizeObserver = null;
+        }
+        if (this.observer) {
+            try { this.observer.disconnect(); } catch (_) {}
+            this.observer = null;
+        }
+        if (this.unifiedUnsubscribe) {
+            this.unifiedUnsubscribe();
+            this.unifiedUnsubscribe = null;
+        }
+        if (this.container && this.scrollHandler && typeof this.container.removeEventListener === 'function') {
+            this.container.removeEventListener('scroll', this.scrollHandler);
+            this.scrollHandler = null;
+        }
+        if (this.container && this.container.style && this.prevOverflowAnchor !== null) {
+            this.container.style.overflowAnchor = this.prevOverflowAnchor;
+            this.prevOverflowAnchor = null;
+        }
     }
 }
 

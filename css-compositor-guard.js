@@ -65,6 +65,8 @@ class CssCompositorGuard {
         this.styleElement = null;
         this.sharedSheet = null;
         this.iframeSheets = new WeakMap();
+        this.unifiedObserver = options.unifiedObserver || null;
+        this.unifiedUnsubscribe = null;
         this.intersectionObserver = null;
         this.mutationObserver = null;
 
@@ -99,10 +101,46 @@ class CssCompositorGuard {
 
         this.injectGlobalStyles();
         this.initIntersectionObserver();
-        this.initMutationObserver();
+        if (this.unifiedObserver && typeof this.unifiedObserver.subscribe === 'function') {
+            if (!this.unifiedUnsubscribe) {
+                this.unifiedUnsubscribe = this.unifiedObserver.subscribe('css-compositor-guard', (batch) => {
+                    this.handleUnifiedBatch(batch);
+                });
+            }
+        } else {
+            this.initMutationObserver();
+        }
         this.scanAllExistingHuds();
 
         debugLog('CSS Compositor & Layer Guard initialized.');
+    }
+
+    handleUnifiedBatch(batch) {
+        if (!this.isEnabled || !batch) return;
+        if (Array.isArray(batch.addedMessages)) {
+            for (const node of batch.addedMessages) {
+                this.inspectAndAttach(node);
+            }
+        }
+        if (Array.isArray(batch.addedIframes)) {
+            for (const iframe of batch.addedIframes) {
+                if (this._isTargetHudIframe(iframe)) {
+                    this.protectIframe(iframe);
+                }
+            }
+        }
+        if (Array.isArray(batch.removedMessages)) {
+            for (const node of batch.removedMessages) {
+                this.inspectAndDetach(node);
+            }
+        }
+        if (Array.isArray(batch.removedIframes)) {
+            for (const iframe of batch.removedIframes) {
+                if (this.guardedIframes.has(iframe)) {
+                    this.unprotectIframe(iframe);
+                }
+            }
+        }
     }
 
     /**
@@ -669,6 +707,11 @@ class CssCompositorGuard {
         if (this.intersectionObserver) {
             this.intersectionObserver.disconnect();
             this.intersectionObserver = null;
+        }
+
+        if (this.unifiedUnsubscribe) {
+            this.unifiedUnsubscribe();
+            this.unifiedUnsubscribe = null;
         }
 
         if (this.mutationObserver) {

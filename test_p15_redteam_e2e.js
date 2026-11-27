@@ -29,7 +29,7 @@ import { IframeAssetHoister, SharedSheetRegistry } from './iframe-asset-hoister.
 import { CssCompositorGuard } from './css-compositor-guard.js';
 import { CanvasThrottler } from './canvas-throttler.js';
 import { IframePoolManager } from './iframe-pool-manager.js';
-import { isProtectedIframe } from './iframe-lazy-mounter.js';
+import { UnifiedChatObserver } from './unified-chat-observer.js';
 import {
     initExtension,
     initNetworkInterceptor,
@@ -804,8 +804,8 @@ async function runRedTeamE2E() {
         assert.strictEqual(manifest.version, '3.0.0');
         assert.strictEqual(manifest.js, 'index.js');
         assert.strictEqual(manifest.css, 'style.css');
-        assert.ok(isProtectedIframe({ id: 'TH-message--0-0', className: '', title: '', getAttribute: () => '' }));
-        assert.ok(isProtectedIframe({ id: 'TH-script--2', className: '', title: '', getAttribute: () => '' }));
+        assert.strictEqual(typeof UnifiedChatObserver, 'function');
+        assert.strictEqual(fs.existsSync(path.resolve('./iframe-lazy-mounter.js')), false, 'iframe-lazy-mounter.js must remain deleted in v4 P19+');
 
         const stDiff = execFileSync('git', ['-C', 'D:/ST/SillyTavern', 'status', '--short'], { encoding: 'utf8' }).trim();
         assert.strictEqual(stDiff, '', `D:\\ST\\SillyTavern MUST be completely unmodified! Found: ${stDiff}`);

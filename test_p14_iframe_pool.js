@@ -22,7 +22,6 @@ import {
     captureCanvasSnapshots,
     extractStaticSnapshotBody,
 } from './iframe-pool-manager.js';
-import { IframeLazyMounter, isProtectedIframe } from './iframe-lazy-mounter.js';
 import {
     initExtension,
     IframePoolManager as IndexExportedPoolManager,
@@ -956,21 +955,6 @@ async function runTests() {
         assert.strictEqual(staleHost.parentNode, null, 'Stale .st-shadow-snapshot-host MUST be removed from .TH-render upon swipe/re-render');
         assert.strictEqual(staleHost.listeners.get('click').size, 0, 'Stale host click listener MUST be detached');
         assert.strictEqual(pool.getSnapshotRecord('TH-message--0-0'), null, 'Snapshot entry for swiped iframe MUST be deleted');
-
-        // Verify IframeLazyMounter skips TH-message--* (blob: URL mode) & TH-script--*, and omits estimatedRamSavedMb
-        const thMsgBlob = env.parentDoc.createElement('iframe');
-        thMsgBlob.id = 'TH-message--5-0';
-        thMsgBlob.setAttribute('src', 'blob:http://127.0.0.1/abc');
-        assert.strictEqual(isProtectedIframe(thMsgBlob), true, 'TH-message--* must be protected by IframeLazyMounter');
-
-        const thScript = env.parentDoc.createElement('iframe');
-        thScript.id = 'TH-script--12';
-        thScript.setAttribute('src', 'blob:http://127.0.0.1/def');
-        assert.strictEqual(isProtectedIframe(thScript), true, 'TH-script--* must be protected by IframeLazyMounter');
-
-        const mounter = new IframeLazyMounter();
-        const mStats = mounter.getStats();
-        assert.strictEqual('estimatedRamSavedMb' in mStats, false, 'estimatedRamSavedMb placeholder must be removed');
 
         pool.destroy();
         env.cleanupGlobals();

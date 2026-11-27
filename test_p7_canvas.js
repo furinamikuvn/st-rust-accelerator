@@ -84,6 +84,8 @@ class MockElement {
 
     setAttribute(name, val) { this.attributes.set(name, String(val)); }
     getAttribute(name) { return this.attributes.get(name) || null; }
+    hasAttribute(name) { return this.attributes.has(name); }
+    getBoundingClientRect() { return { top: 0, bottom: 200, left: 0, right: 300, width: 300, height: 200 }; }
 
     appendChild(child) {
         child.parentNode = this;
@@ -202,134 +204,164 @@ const { CanvasThrottler } = require('./canvas-throttler.js');
 let throttler = null;
 
 // =========================================================================
-// TEST SUITE: 8 BÀI KIỂM THỬ ĐỘC LẬP THEO CHUẨN KỸ NGHỆ
+// TEST SUITE: 8 BÀI KIỂM THỬ ĐỘC LẬP THEO CHUẨN KỸ NGHỆ (D32 Iframe-Only rAF)
 // =========================================================================
 
-runTest('Khởi tạo CanvasThrottler & Bọc an toàn window.requestAnimationFrame', () => {
+function createMockHudIframe(id = 'TH-message--1--0') {
+    const iframe = new MockElement('iframe', id);
+    iframe.setAttribute('srcdoc', '<html><body></body></html>');
+    const iHead = new MockElement('head');
+    const iBody = new MockElement('body');
+    const iHtml = new MockElement('html');
+    iHtml.appendChild(iHead);
+    iHtml.appendChild(iBody);
+
+    const iWin = {
+        requestAnimationFrame: mockNativeRAF,
+        cancelAnimationFrame: mockNativeCAF,
+        document: null,
+    };
+    const iDoc = {
+        URL: 'about:srcdoc',
+        defaultView: iWin,
+        documentElement: iHtml,
+        head: iHead,
+        body: iBody,
+        createElement: (tag) => new MockElement(tag),
+        querySelectorAll: (sel) => iHtml.querySelectorAll(sel),
+        addEventListener: (evt, h) => iBody.addEventListener(evt, h),
+        removeEventListener: (evt, h) => iBody.removeEventListener(evt, h),
+    };
+    iWin.document = iDoc;
+    iframe.contentWindow = iWin;
+    iframe.contentDocument = iDoc;
+    return iframe;
+}
+
+let testIframe = null;
+
+runTest('Khởi tạo CanvasThrottler & Giữ Nguyên 100% Native window.requestAnimationFrame (D32)', () => {
     throttler = new CanvasThrottler({ chatSelector: '#chat', debug: false });
     throttler.init();
 
-    assert(throttler.originalRAF, 'Hàm originalRAF phải được lưu giữ');
-    assert.notStrictEqual(window.requestAnimationFrame, mockNativeRAF, 'window.requestAnimationFrame phải được thay thế');
+    assert.strictEqual(window.requestAnimationFrame, mockNativeRAF, 'Parent window.requestAnimationFrame TUYỆT ĐỐI không được bị bọc');
+    assert.strictEqual(window.cancelAnimationFrame, mockNativeCAF, 'Parent window.cancelAnimationFrame TUYỆT ĐỐI không được bị bọc');
+    assert.strictEqual(throttler.originalRAF, null, 'originalRAF trên parent phải null');
+    assert.strictEqual(throttler.getStats().parentWindowRafPatched, false);
 });
 
-runTest('Tự động phát hiện và đăng ký thẻ <canvas> mới trong DOM (Tensura++ 9 canvas)', () => {
-    // Tạo 1 message chứa thẻ canvas radar game HUD
-    const msgElement = new MockElement('div', 'msg-1', 'mes_text');
+runTest('Tự động phát hiện HUD iframe & đăng ký <canvas> bên trong (Tensura++ 9 canvas)', () => {
+    const msgElement = new MockElement('div', 'msg-1', 'mes');
+    testIframe = createMockHudIframe('TH-message--1--0');
     const canvas1 = new MockElement('canvas', 'radar-canvas');
-    msgElement.appendChild(canvas1);
+    testIframe.contentDocument.body.appendChild(canvas1);
+    msgElement.appendChild(testIframe);
 
     activeMutationObserver.triggerAdd(global.mockChat, msgElement);
 
-    console.log(`\n       - Total registered canvases: ${throttler.canvasRegistry.size}`);
-    assert.strictEqual(throttler.canvasRegistry.size, 1, 'Thẻ canvas radar phải được đăng ký');
+    console.log(`\n       - Guarded iframes: ${throttler.iframeStates.size}, Total canvases: ${throttler.canvasRegistry.size}`);
+    assert.strictEqual(throttler.iframeStates.size, 1, 'HUD iframe phải được theo dõi');
+    assert.strictEqual(throttler.canvasRegistry.size, 1, 'Thẻ canvas bên trong iframe phải được đăng ký');
     assert(throttler.canvasRegistry.has(canvas1), 'Thẻ canvas1 phải nằm trong registry');
+    assert.notStrictEqual(testIframe.contentWindow.requestAnimationFrame, mockNativeRAF, 'iframe.contentWindow.requestAnimationFrame phải được điều tốc');
+    assert.strictEqual(window.requestAnimationFrame, mockNativeRAF, 'Parent window.requestAnimationFrame vẫn phải là native');
 });
 
-runTest('Điều tốc 0 FPS khi canvas trượt khỏi Viewport (isIntersecting = false)', () => {
-    const canvas1 = Array.from(throttler.canvasRegistry.keys())[0];
+runTest('Điều tốc 0 FPS cho iframe offscreen nhưng giữ Parent window.rAF chạy tự do (120Hz Guard)', () => {
+    activeIntersectionObserver.trigger(testIframe, false, 0.0);
 
-    // Mô phỏng người dùng cuộn chuột: Canvas trôi khỏi màn hình
-    activeIntersectionObserver.trigger(canvas1, false, 0.0);
+    let iframeCallbackExecuted = false;
+    testIframe.contentWindow.requestAnimationFrame(() => {
+        iframeCallbackExecuted = true;
+    });
 
-    let callbackExecuted = false;
-    const reqId = window.requestAnimationFrame((t) => {
-        callbackExecuted = true;
+    let parentCallbackExecuted = false;
+    window.requestAnimationFrame(() => {
+        parentCallbackExecuted = true;
     });
 
     console.log(`\n       - Current Mode: "${throttler.getCurrentGlobalMode()}"`);
     console.log(`       - Frames saved: ${throttler.totalFramesSaved}`);
 
-    // Kích hoạt nhịp animation gốc
     triggerNextAnimationFrame();
 
-    assert.strictEqual(throttler.getCurrentGlobalMode(), 'OFFSCREEN', 'Chế độ toàn cục phải là OFFSCREEN');
-    assert.strictEqual(callbackExecuted, false, 'Callback vẽ phải bị tạm hoãn ở 0 FPS');
+    assert.strictEqual(throttler.getCurrentGlobalMode(), 'OFFSCREEN', 'Chế độ phải là OFFSCREEN');
+    assert.strictEqual(iframeCallbackExecuted, false, 'Callback vẽ trong iframe offscreen phải bị hoãn ở 0 FPS');
+    assert.strictEqual(parentCallbackExecuted, true, 'Callback trên trang chính (window.rAF) KHÔNG ĐƯỢC bị hoãn');
     assert(throttler.totalFramesSaved > 0, 'Số frame tiết kiệm phải tăng lên');
 });
 
-runTest('Điều tốc 30 FPS khi canvas hiển thị nhàn rỗi (Ambient Idle Mode ~33ms)', () => {
-    const canvas1 = Array.from(throttler.canvasRegistry.keys())[0];
-
-    // Canvas quay lại màn hình
-    activeIntersectionObserver.trigger(canvas1, true, 1.0);
-    triggerNextAnimationFrame(); // xả deferred
+runTest('Điều tốc 30 FPS khi HUD iframe hiển thị nhàn rỗi (Ambient Idle Mode ~33ms)', () => {
+    activeIntersectionObserver.trigger(testIframe, true, 1.0);
+    triggerNextAnimationFrame();
 
     console.log(`\n       - Current Mode: "${throttler.getCurrentGlobalMode()}"`);
     assert.strictEqual(throttler.getCurrentGlobalMode(), 'IDLE', 'Chế độ nhàn rỗi phải là IDLE (30 FPS)');
 
     let executionCount = 0;
-    // Chạy vòng lặp 5 lần với delta = 16ms (tốc độ 60 FPS từ game script)
     for (let f = 0; f < 5; f++) {
-        advanceTime(16); // 16ms trôi qua (chuẩn 60 FPS)
-        window.requestAnimationFrame(() => {
+        advanceTime(16);
+        testIframe.contentWindow.requestAnimationFrame(() => {
             executionCount++;
         });
         triggerNextAnimationFrame();
     }
 
     console.log(`       - Số lần thực thi thực tế trên 5 lượt 16ms: ${executionCount} lượt`);
-    // Ở nhịp 30 FPS (~33ms), 5 lượt 16ms (tổng 80ms) chỉ được thực thi ~2-3 frame thay vì cả 5
     assert(executionCount < 5, '30 FPS mode phải bỏ qua/hoãn các khung hình đến sớm hơn 32ms');
     assert(executionCount >= 2, 'Vẫn phải bảo đảm nhịp vẽ 30 FPS đều đặn');
 });
 
-runTest('Tự động bung hết tốc lực 60 FPS khi có sự kiện tương tác chuột (mouseenter)', () => {
-    const canvas1 = Array.from(throttler.canvasRegistry.keys())[0];
-
-    // Người dùng rê chuột vào canvas
-    canvas1.dispatchEvent('mouseenter');
+runTest('Tự động bung hết tốc lực 60/120Hz FPS khi có tương tác chuột vào HUD iframe (mouseenter)', () => {
+    testIframe.dispatchEvent('mouseenter');
 
     console.log(`\n       - Current Mode after mouseenter: "${throttler.getCurrentGlobalMode()}"`);
-    assert.strictEqual(throttler.getCurrentGlobalMode(), 'ACTIVE', 'Phải kích hoạt chế độ ACTIVE 60 FPS ngay lập tức');
+    assert.strictEqual(throttler.getCurrentGlobalMode(), 'ACTIVE', 'Phải kích hoạt chế độ ACTIVE ngay lập tức');
 
     let activeRuns = 0;
-    // Chạy 3 lượt cách nhau 16ms
     for (let f = 0; f < 3; f++) {
         advanceTime(16);
-        window.requestAnimationFrame(() => {
+        testIframe.contentWindow.requestAnimationFrame(() => {
             activeRuns++;
         });
         triggerNextAnimationFrame();
     }
 
-    console.log(`       - Số frame thực thi liên tiếp ở 60 FPS: ${activeRuns}/3`);
-    assert.strictEqual(activeRuns, 3, 'Chế độ 60 FPS phải chạy đầy đủ 100% khung hình mà không bị drop');
+    console.log(`       - Số frame thực thi liên tiếp ở full FPS: ${activeRuns}/3`);
+    assert.strictEqual(activeRuns, 3, 'Chế độ ACTIVE phải chạy đầy đủ 100% khung hình mà không bị drop');
 });
 
-runTest('Tự động hạ từ 60 FPS về 30 FPS sau thời gian chờ (timeout 3.000ms)', () => {
-    // Tua nhanh thời gian thêm 3.500ms
+runTest('Tự động hạ từ ACTIVE về 30 FPS sau thời gian chờ (timeout 3.000ms)', () => {
     advanceTime(3500);
 
     console.log(`\n       - Current Mode after 3.5s idle: "${throttler.getCurrentGlobalMode()}"`);
     assert.strictEqual(throttler.getCurrentGlobalMode(), 'IDLE', 'Hết 3 giây không tương tác phải tự động hạ về IDLE 30 FPS');
 });
 
-runTest('Hoạt động chuẩn xác của cancelAnimationFrame (Hủy callback thành công)', () => {
+runTest('Hoạt động chuẩn xác của iframe.contentWindow.cancelAnimationFrame (Hủy callback thành công)', () => {
     let canceledRan = false;
-    const cancelId = window.requestAnimationFrame(() => {
+    const cancelId = testIframe.contentWindow.requestAnimationFrame(() => {
         canceledRan = true;
     });
 
-    window.cancelAnimationFrame(cancelId);
+    testIframe.contentWindow.cancelAnimationFrame(cancelId);
     triggerNextAnimationFrame();
 
     console.log(`\n       - Canceled callback executed: ${canceledRan}`);
     assert.strictEqual(canceledRan, false, 'Callback đã bị cancel không được phép thực thi');
 });
 
-runTest('Cơ chế Bật/Tắt động (setEnabled) và khôi phục originalRAF khi destroy()', () => {
+runTest('Cơ chế Bật/Tắt động (setEnabled) và hoàn nguyên iframe.contentWindow.rAF khi destroy()', () => {
     const statsBefore = throttler.getStats();
     console.log(`\n       - Stats trước khi destroy:`, statsBefore);
     assert(statsBefore.totalCanvases >= 1);
 
-    // Test setEnabled(false)
     throttler.setEnabled(false);
     assert.strictEqual(throttler.isEnabled, false);
 
-    // Test destroy()
     throttler.destroy();
-    assert.strictEqual(window.requestAnimationFrame, mockNativeRAF, 'window.requestAnimationFrame phải được hoàn nguyên 100%');
+    assert.strictEqual(window.requestAnimationFrame, mockNativeRAF, 'Parent window.requestAnimationFrame luôn giữ nguyên 100% native');
+    assert.strictEqual(testIframe.contentWindow.requestAnimationFrame, mockNativeRAF, 'iframe.contentWindow.requestAnimationFrame phải được hoàn nguyên 100%');
     assert.strictEqual(throttler.canvasRegistry.size, 0, 'Registry phải được dọn sạch');
 });
 

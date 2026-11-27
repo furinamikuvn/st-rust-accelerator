@@ -1,10 +1,10 @@
 /**
- * Canvas Motion Throttler & Adaptive Frame Rate Controller (0/30/60 FPS).
- * Intercepts requestAnimationFrame to throttle HTML5 canvas rendering loops:
+ * Canvas Motion Throttler & Adaptive Frame Rate Controller (0/30/60 FPS, Iframe-Only rAF).
+ * Intercepts `iframe.contentWindow.requestAnimationFrame` ONLY inside HUD iframes:
  * - 0 FPS: When off-screen (deferred execution to save 100% GPU cycles).
  * - 30 FPS: When visible but idle (ambient rendering mode).
- * - 60 FPS: When actively receiving user interaction (hover, click, touch) for 3 seconds.
- * Features zero-overhead bypass when no canvas elements exist in the DOM.
+ * - Full native FPS (60/120Hz): When actively receiving user interaction (hover, click, touch) for 3 seconds.
+ * NEVER wraps or touches parent `window.requestAnimationFrame` / `window.cancelAnimationFrame` (D32).
  */
 
 function debugLog(message, ...args) {
@@ -54,6 +54,8 @@ class CanvasThrottler {
         this.originalRAF = null;
         this.originalCAF = null;
 
+        this.unifiedObserver = options.unifiedObserver || null;
+        this.unifiedUnsubscribe = null;
         this.mutationObserver = null;
         this.intersectionObserver = null;
 
@@ -66,12 +68,11 @@ class CanvasThrottler {
         this.activeRequests = new Map();
         this.lastFrameTimestamp = 0;
         this.totalFramesSaved = 0;
-
-        this.boundHandleRAF = this.handleRequestAnimationFrame.bind(this);
     }
 
     /**
-     * Initializes rAF interception, observers, and registers existing DOM canvases & iframes.
+     * Initializes iframe-only rAF interception, observers, and registers existing HUD iframes & canvases.
+     * Guarantees parent `window.requestAnimationFrame` / `cancelAnimationFrame` remain 100% native (D32).
      */
     init() {
         if (!this.isEnabled) return;
@@ -83,40 +84,48 @@ class CanvasThrottler {
             }
         };
 
-        this.interceptRAF();
         this.initIntersectionObserver();
-        this.initMutationObserver();
+        if (this.unifiedObserver && typeof this.unifiedObserver.subscribe === 'function') {
+            if (!this.unifiedUnsubscribe) {
+                this.unifiedUnsubscribe = this.unifiedObserver.subscribe('canvas-throttler', (batch) => {
+                    this.handleUnifiedBatch(batch);
+                });
+            }
+        } else {
+            this.initMutationObserver();
+        }
         this.scanExistingCanvases();
 
-        debugLog('Canvas Motion Throttler initialized.');
+        debugLog('Canvas Motion Throttler initialized (Iframe-Only rAF, parent window.rAF native).');
     }
 
-    /**
-     * Intercepts window.requestAnimationFrame and window.cancelAnimationFrame.
-     */
-    interceptRAF() {
-        if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') return;
-        if (this.originalRAF) return;
+    handleUnifiedBatch(batch) {
+        if (!this.isEnabled || !batch) return;
 
-        this.originalRAF = window.requestAnimationFrame;
-        this.originalCAF = window.cancelAnimationFrame ? window.cancelAnimationFrame : null;
-
-        const self = this;
-
-        window.requestAnimationFrame = function (callback) {
-            if (!self.isEnabled) {
-                return self.originalRAF.call(window, callback);
+        if (Array.isArray(batch.addedMessages)) {
+            for (const node of batch.addedMessages) {
+                this.inspectAndRegisterCanvases(node);
             }
-            return self.boundHandleRAF(callback);
-        };
-
-        window.cancelAnimationFrame = function (id) {
-            if (!self.isEnabled) {
-                if (self.originalCAF) self.originalCAF.call(window, id);
-                return;
+        }
+        if (Array.isArray(batch.addedIframes)) {
+            for (const iframe of batch.addedIframes) {
+                if (this._isTargetHudIframe(iframe)) {
+                    this.attachToIframe(iframe);
+                }
             }
-            self.handleCancelAnimationFrame(id);
-        };
+        }
+        if (Array.isArray(batch.removedMessages)) {
+            for (const node of batch.removedMessages) {
+                this.inspectAndUnregisterCanvases(node);
+            }
+        }
+        if (Array.isArray(batch.removedIframes)) {
+            for (const iframe of batch.removedIframes) {
+                if (this.iframeStates.has(iframe)) {
+                    this.detachFromIframe(iframe);
+                }
+            }
+        }
     }
 
     /**
@@ -206,44 +215,6 @@ class CanvasThrottler {
         }
     }
 
-    /**
-     * Throttles parent `window.requestAnimationFrame` callbacks according to active parent canvas state.
-     *
-     * @param {Function} callback - Animation callback
-     * @returns {number} Request ID
-     */
-    handleRequestAnimationFrame(callback) {
-        if (typeof callback !== 'function') return 0;
-
-        if (this.canvasRegistry.size === 0) {
-            return this.originalRAF.call(window, callback);
-        }
-
-        return this._scheduleManagedRAF({
-            ownerWindow: window,
-            origRAF: this.originalRAF,
-            requestsMap: this.activeRequests,
-            stateRef: this,
-            mode: this.getCurrentGlobalMode(),
-            callback,
-            isIframe: false,
-        });
-    }
-
-    /**
-     * Cancels an active or deferred animation frame request on the parent window.
-     *
-     * @param {number} id - Request ID
-     */
-    handleCancelAnimationFrame(id) {
-        this._cancelManagedRAF({
-            ownerWindow: window,
-            origCAF: this.originalCAF,
-            requestsMap: this.activeRequests,
-            id,
-        });
-    }
-
     getIframeMode(iframeState) {
         if (!iframeState) return 'NONE';
         if (!iframeState.isIntersecting) return 'OFFSCREEN';
@@ -255,17 +226,17 @@ class CanvasThrottler {
     }
 
     /**
-     * Determines current global throttling mode (NONE, OFFSCREEN, IDLE, ACTIVE).
+     * Determines current global throttling mode across tracked HUD iframes & canvases (NONE, OFFSCREEN, IDLE, ACTIVE).
      *
      * @returns {string} Mode identifier
      */
     getCurrentGlobalMode() {
-        if (this.canvasRegistry.size === 0) return 'NONE';
-
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        let hasTracked = false;
         let hasOnscreen = false;
 
-        for (const [_, state] of this.canvasRegistry) {
+        for (const [_, state] of this.iframeStates) {
+            hasTracked = true;
             if (state.isIntersecting) {
                 hasOnscreen = true;
                 if (state.activeUntil && state.activeUntil > now) {
@@ -274,10 +245,18 @@ class CanvasThrottler {
             }
         }
 
-        if (!hasOnscreen) {
-            return 'OFFSCREEN';
+        for (const [_, state] of this.canvasRegistry) {
+            hasTracked = true;
+            if (state.isIntersecting) {
+                hasOnscreen = true;
+                if (state.activeUntil && state.activeUntil > now) {
+                    return 'ACTIVE';
+                }
+            }
         }
 
+        if (!hasTracked) return 'NONE';
+        if (!hasOnscreen) return 'OFFSCREEN';
         return 'IDLE';
     }
 
@@ -289,8 +268,6 @@ class CanvasThrottler {
 
         this.intersectionObserver = new IntersectionObserver((entries) => {
             if (!this.isEnabled) return;
-
-            let becameOnscreen = false;
 
             for (const entry of entries) {
                 const target = entry.target;
@@ -311,15 +288,8 @@ class CanvasThrottler {
 
                 const state = this.canvasRegistry.get(target);
                 if (state) {
-                    if (!state.isIntersecting && isVisible) {
-                        becameOnscreen = true;
-                    }
                     state.isIntersecting = isVisible;
                 }
-            }
-
-            if (becameOnscreen) {
-                this.flushDeferredRequests();
             }
         }, {
             root: null,
@@ -351,23 +321,9 @@ class CanvasThrottler {
     }
 
     /**
-     * Dispatches deferred animation frame requests when a canvas re-enters the viewport.
+     * Parent window rAF is never intercepted in D32; retained as a no-op for API symmetry.
      */
-    flushDeferredRequests() {
-        if (this.activeRequests.size === 0) return;
-
-        const deferred = [];
-        for (const [id, req] of this.activeRequests) {
-            if (req.isDeferred) {
-                deferred.push({ id, callback: req.callback });
-            }
-        }
-
-        for (const item of deferred) {
-            this.activeRequests.delete(item.id);
-            this.handleRequestAnimationFrame(item.callback);
-        }
-    }
+    flushDeferredRequests() {}
 
     /**
      * Initializes MutationObserver to capture dynamically created canvas elements.
@@ -548,7 +504,12 @@ class CanvasThrottler {
                 if (isNewWin) {
                     const activateIframeInteraction = () => {
                         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-                        state.activeUntil = now + (self.options.activeDurationMs || 3000);
+                        const until = now + (self.options.activeDurationMs || 3000);
+                        state.activeUntil = until;
+                        for (const c of state.canvases) {
+                            const cState = self.canvasRegistry.get(c);
+                            if (cState) cState.activeUntil = until;
+                        }
                     };
                     state._activateHandler = activateIframeInteraction;
                 }
@@ -798,6 +759,7 @@ class CanvasThrottler {
 
         return {
             isEnabled: this.isEnabled,
+            parentWindowRafPatched: false,
             totalCanvases: this.canvasRegistry.size,
             offscreenCanvases: offscreenCount,
             idleCanvases: idleCount,
@@ -812,27 +774,22 @@ class CanvasThrottler {
     }
 
     /**
-     * Completely destroys the throttler and restores original requestAnimationFrame hooks.
+     * Completely destroys the throttler and restores iframe rAF hooks (parent window.rAF is never modified).
      */
     destroy() {
         this.setEnabled(false);
 
-        if (typeof window !== 'undefined') {
-            if (window.__ST_RUST_CANVAS_PATCH_IFRAME__) {
-                try {
-                    delete window.__ST_RUST_CANVAS_PATCH_IFRAME__;
-                } catch (_) {
-                    window.__ST_RUST_CANVAS_PATCH_IFRAME__ = undefined;
-                }
+        if (typeof window !== 'undefined' && window.__ST_RUST_CANVAS_PATCH_IFRAME__) {
+            try {
+                delete window.__ST_RUST_CANVAS_PATCH_IFRAME__;
+            } catch (_) {
+                window.__ST_RUST_CANVAS_PATCH_IFRAME__ = undefined;
             }
-            if (this.originalRAF) {
-                window.requestAnimationFrame = this.originalRAF;
-                if (this.originalCAF) {
-                    window.cancelAnimationFrame = this.originalCAF;
-                }
-                this.originalRAF = null;
-                this.originalCAF = null;
-            }
+        }
+
+        if (this.unifiedUnsubscribe) {
+            this.unifiedUnsubscribe();
+            this.unifiedUnsubscribe = null;
         }
 
         for (const iframe of Array.from(this.iframeStates.keys())) {

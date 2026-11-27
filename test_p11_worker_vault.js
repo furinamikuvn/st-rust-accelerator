@@ -576,9 +576,10 @@ async function runTests() {
             );
             const scrubbedTeyvatArr = JSON.parse(scrubbedTeyvatText);
             assert(scrubbedTeyvatArr[0].chat_metadata.multiverse_hypervisor.__st_rust_vault_ref);
-            // Tail message (<= 15) preserves inline fields if present!
-            if (scrubbedTeyvatArr[1] && scrubbedTeyvatArr[1].variables) {
-                assert.strictEqual(scrubbedTeyvatArr[1].variables.__st_rust_vault_ref, undefined);
+            // Tail message (<= 15 from end) preserves inline fields if present!
+            const tailCheckMsg = scrubbedTeyvatArr[Math.max(1, scrubbedTeyvatArr.length - 1)];
+            if (tailCheckMsg && tailCheckMsg.variables) {
+                assert.strictEqual(tailCheckMsg.variables.__st_rust_vault_ref, undefined);
             }
 
             const postStats = await client.refreshStats();

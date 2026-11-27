@@ -322,6 +322,8 @@ class IframeAssetHoister {
         this.iframePlans = new WeakMap();       // iframe -> { sheetKeys, tailwindSig, isTailwindProducer, styleHashesRemoved }
         this.processedDocs = new WeakSet();
         this.loadListeners = new WeakMap();     // iframe -> handler
+        this.unifiedObserver = options.unifiedObserver || null;
+        this.unifiedUnsubscribe = null;
         this.mutationObserver = null;
 
         this.origSrcdocDesc = null;
@@ -344,8 +346,32 @@ class IframeAssetHoister {
 
     init() {
         this.installHooks();
-        this.initMutationObserver();
+        if (this.unifiedObserver && typeof this.unifiedObserver.subscribe === 'function') {
+            if (!this.unifiedUnsubscribe) {
+                this.unifiedUnsubscribe = this.unifiedObserver.subscribe('iframe-asset-hoister', (batch) => {
+                    this.handleUnifiedBatch(batch);
+                });
+            }
+        } else {
+            this.initMutationObserver();
+        }
         this.scanExistingIframes();
+    }
+
+    handleUnifiedBatch(batch) {
+        if (!this.isEnabled || !batch) return;
+        if (Array.isArray(batch.addedIframes)) {
+            for (const iframe of batch.addedIframes) {
+                if (!this.isTargetHudIframe(iframe)) continue;
+                this.attachLoadListener(iframe);
+                this.applyHoistedAssetsToIframe(iframe);
+            }
+        }
+        if (Array.isArray(batch.removedIframes)) {
+            for (const iframe of batch.removedIframes) {
+                this.cleanupSubtree(iframe);
+            }
+        }
     }
 
     /**
@@ -1104,6 +1130,11 @@ class IframeAssetHoister {
 
     destroy() {
         this.isEnabled = false;
+
+        if (this.unifiedUnsubscribe) {
+            this.unifiedUnsubscribe();
+            this.unifiedUnsubscribe = null;
+        }
 
         if (this.mutationObserver) {
             this.mutationObserver.disconnect();

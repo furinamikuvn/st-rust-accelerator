@@ -3,17 +3,17 @@
  * Orchestrates all acceleration layers:
  * 1. Network Interceptor & JSON Pruning (Shield 2)
  * 2. WASM LZ4 Chat Vault & Tokenizer (Shield 3)
- * 3. DOM Virtual Scroller (15-18 messages window, 60 FPS)
- * 4. Lazy Iframe HUD Mounter (suspends dormant HUD iframes)
+ * 3. DOM Virtual Scroller (15-18 messages window, ResizeObserver + Scroll Anchoring)
+ * 4. Unified Chat Observer (#chat single observer + Early Text-Stream Filter)
  * 5. CSS Compositor & Layer Guard (layout containment and keyframe pausing)
- * 6. Canvas Motion Throttler (adaptive 0/30/60 FPS pacing)
+ * 6. Canvas Motion Throttler (adaptive 0/30/60 FPS pacing, Iframe-Only rAF)
  * Provides an interactive UI Settings Drawer for real-time telemetry and A/B controls.
  */
 
 import { WorldbookFastScanner, worldbookFastScanner, buildWorldbookMatcher, scanWorldbookFast } from './worldbook-fast-scanner.js';
 import { TokenCacheGuard, tokenCacheGuard } from './token-cache-guard.js';
 import { VirtualScroller } from './dom-virtual-scroller.js';
-import { IframeLazyMounter } from './iframe-lazy-mounter.js';
+import { UnifiedChatObserver } from './unified-chat-observer.js';
 import { ProxyVariableGuard } from './proxy-variable-guard.js';
 import { CssCompositorGuard } from './css-compositor-guard.js';
 import { CanvasThrottler } from './canvas-throttler.js';
@@ -306,7 +306,7 @@ async function probeDualGearStatus({ force = false, timeoutMs = GEAR_PROBE_TIMEO
 }
 
 let scrollerInstance = null;
-let lazyMounterInstance = null;
+let unifiedObserverInstance = null;
 let assetHoisterInstance = null;
 let compositorGuardInstance = null;
 let canvasThrottlerInstance = null;
@@ -325,7 +325,6 @@ const rehydrationGuard = new RehydrationGuard({
 
 let isInterceptorEnabled = true;
 let isScrollerEnabled = true;
-let isLazyMounterEnabled = true;
 let isAssetHoisterEnabled = true;
 let isCompositorGuardEnabled = true;
 let isCanvasThrottlerEnabled = true;
@@ -861,21 +860,12 @@ async function processLoadedChatResponse(response, chatKey, { allowPrune = true 
             totalInterceptedChats++;
             saveTelemetryStorage();
 
-            let hasProxied = false;
-            for (let i = 0; i < chatArray.length; i++) {
-                const msg = chatArray[i];
-                if (msg && msg.variables && typeof msg.variables === 'object') {
-                    chatArray[i] = ProxyVariableGuard.protectMessage(msg);
-                    hasProxied = true;
-                }
-            }
-
             rehydrationGuard.captureChat(chatKey, chatArray, {
                 snapshotLine0: true,
-                hasProxiedVariables: hasProxied,
+                hasProxiedVariables: false,
             });
 
-            return createJsonResponse(ProxyVariableGuard.unwrap(chatArray), response);
+            return createJsonResponse(chatArray, response);
         }
     } catch (err) {
         console.warn('[ST-Rust] Error intercepting chat payload (pass-through active):', err);
@@ -1521,12 +1511,6 @@ function installPointerPrehydrate() {
     document.addEventListener('pointerdown', handleInteraction, true);
 }
 
-function protectActiveChatTail() {
-    const activeChat = getActiveChatArray();
-    if (!Array.isArray(activeChat) || activeChat.length === 0) return;
-    ProxyVariableGuard.deduplicateAndProtectMessages(activeChat, fastHash64Hex);
-}
-
 async function warmActiveChatColdReads() {
     const activeChat = getActiveChatArray();
     const ctx = getActiveStContext();
@@ -1823,7 +1807,6 @@ function installEventSourceHooks(explicitEv = null) {
 
         subscribeFirst(chatChangedEvent, async () => {
             installExtensionReadHooks();
-            protectActiveChatTail();
             await Promise.all([
                 ensureCurrentSelectionHydrated(),
                 warmActiveChatColdReads().catch(() => false),
@@ -1835,7 +1818,6 @@ function installEventSourceHooks(explicitEv = null) {
 
         subscribeFirst(chatLoadedEvent, async () => {
             installExtensionReadHooks();
-            protectActiveChatTail();
             await Promise.all([
                 ensureCurrentSelectionHydrated(),
                 warmActiveChatColdReads().catch(() => false),
@@ -1909,35 +1891,44 @@ async function initExtension() {
         installEventSourceHooks();
 
         if (typeof document !== 'undefined') {
+            unifiedObserverInstance = new UnifiedChatObserver({ chatSelector: '#chat' });
+            const startUnifiedObserver = () => {
+                if (unifiedObserverInstance && !unifiedObserverInstance.start('#chat')) {
+                    setTimeout(startUnifiedObserver, 250);
+                }
+            };
+            startUnifiedObserver();
+
             scrollerInstance = new VirtualScroller('#chat', {
                 maxVisibleItems: 18,
                 estimatedItemHeight: 120,
+                unifiedObserver: unifiedObserverInstance,
                 onChatCleared: () => {
                     if (iframePoolInstance) iframePoolInstance.clearSnapshots();
                 },
             });
             scrollerInstance.init();
 
-            lazyMounterInstance = new IframeLazyMounter();
-            lazyMounterInstance.init();
-
             assetHoisterInstance = new IframeAssetHoister({
                 chatSelector: '#chat',
                 minStyleBytes: 256,
                 minDataUriBytes: 1024,
+                unifiedObserver: unifiedObserverInstance,
             });
             assetHoisterInstance.init();
 
             compositorGuardInstance = new CssCompositorGuard({
                 chatSelector: '#chat',
-                maxBlurPx: 8
+                maxBlurPx: 8,
+                unifiedObserver: unifiedObserverInstance,
             });
             compositorGuardInstance.init();
 
             canvasThrottlerInstance = new CanvasThrottler({
                 chatSelector: '#chat',
                 targetIdleFps: 30,
-                activeDurationMs: 3000
+                activeDurationMs: 3000,
+                unifiedObserver: unifiedObserverInstance,
             });
             canvasThrottlerInstance.init();
 
@@ -1956,6 +1947,7 @@ async function initExtension() {
                 hoister: assetHoisterInstance,
                 compositorGuard: compositorGuardInstance,
                 canvasThrottler: canvasThrottlerInstance,
+                unifiedObserver: unifiedObserverInstance,
             });
             iframePoolInstance.init();
 
@@ -1969,7 +1961,7 @@ async function initExtension() {
             window.__ST_RUST_ACCELERATOR = {
                 isReady: () => vaultClient.isReady(),
                 scroller: scrollerInstance,
-                lazyMounter: lazyMounterInstance,
+                unifiedObserver: unifiedObserverInstance,
                 assetHoister: assetHoisterInstance,
                 compositorGuard: compositorGuardInstance,
                 canvasThrottler: canvasThrottlerInstance,
@@ -2000,11 +1992,6 @@ async function initExtension() {
                 toggleInterceptor: (val) => {
                     isInterceptorEnabled = val;
                     tokenCacheGuard.setEnabled(val);
-                    updateTelemetryUI();
-                },
-                toggleLazyMounter: (val) => {
-                    isLazyMounterEnabled = val;
-                    if (lazyMounterInstance) lazyMounterInstance.setEnabled(val);
                     updateTelemetryUI();
                 },
                 toggleAssetHoister: (val) => {
@@ -2041,7 +2028,6 @@ async function initExtension() {
                     dualGear: getDualGearState(),
                     isScrollerEnabled,
                     isInterceptorEnabled,
-                    isLazyMounterEnabled,
                     isAssetHoisterEnabled,
                     isCompositorGuardEnabled,
                     isCanvasThrottlerEnabled,
@@ -2055,7 +2041,7 @@ async function initExtension() {
                     worldbookScannerStats: worldbookFastScanner.getStats(),
                     tokenCacheStats: tokenCacheGuard.getStats(),
                     scrollerStats: scrollerInstance ? scrollerInstance.getStats() : null,
-                    lazyMounterStats: lazyMounterInstance ? lazyMounterInstance.getStats() : null,
+                    unifiedObserverStats: unifiedObserverInstance ? unifiedObserverInstance.getStats() : null,
                     assetHoisterStats: assetHoisterInstance ? assetHoisterInstance.getStats() : null,
                     compositorStats: compositorGuardInstance ? compositorGuardInstance.getStats() : null,
                     canvasStats: canvasThrottlerInstance ? canvasThrottlerInstance.getStats() : null,
@@ -2108,7 +2094,7 @@ export {
     tokenCacheGuard,
     TokenCacheGuard,
     VirtualScroller,
-    IframeLazyMounter,
+    UnifiedChatObserver,
     IframeAssetHoister,
     IframePoolManager,
     ProxyVariableGuard,

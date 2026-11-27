@@ -343,8 +343,15 @@ async function runBombardmentAudit() {
             }
 
             // -----------------------------------------------------------------
-            // B. TẠO DỮ LIỆU MÔ PHỎNG THẺ TENSURA++ (9 CANVAS)
+            // B. TẠO DỮ LIỆU MÔ PHỎNG THẺ TENSURA++ (9 CANVAS TRONG HUD IFRAME)
             // -----------------------------------------------------------------
+            const tensuraIframe = new MockElement('iframe', `TH-message--${cycle}--0`, 'tensura-game-hud');
+            tensuraIframe.setAttribute('srcdoc', '<html><body></body></html>');
+            const iHtml = new MockElement('html');
+            const iHead = new MockElement('head');
+            const iBody = new MockElement('body');
+            iHtml.appendChild(iHead);
+            iHtml.appendChild(iBody);
             const tensuraContainer = new MockElement('div', `tensura-hud-${cycle}`, 'tensura-game-hud');
             const canvases = [];
             for (let c = 0; c < 9; c++) {
@@ -352,11 +359,31 @@ async function runBombardmentAudit() {
                 tensuraContainer.appendChild(cv);
                 canvases.push(cv);
             }
+            iBody.appendChild(tensuraContainer);
+            const iWin = {
+                requestAnimationFrame: mockNativeRAF,
+                cancelAnimationFrame: mockNativeCAF,
+                document: null,
+            };
+            const iDoc = {
+                URL: 'about:srcdoc',
+                defaultView: iWin,
+                documentElement: iHtml,
+                head: iHead,
+                body: iBody,
+                createElement: (tag) => new MockElement(tag),
+                querySelectorAll: (sel) => iHtml.querySelectorAll(sel),
+                addEventListener: (evt, h) => iBody.addEventListener(evt, h),
+                removeEventListener: (evt, h) => iBody.removeEventListener(evt, h),
+            };
+            iWin.document = iDoc;
+            tensuraIframe.contentWindow = iWin;
+            tensuraIframe.contentDocument = iDoc;
 
             // -----------------------------------------------------------------
             // C. MOUNT VÀO DOM QUA MUTATIONOBSERVER
             // -----------------------------------------------------------------
-            dispatchDomMutation(mockChat, [thienChuongHud, tensuraContainer], []);
+            dispatchDomMutation(mockChat, [thienChuongHud, tensuraIframe], []);
             totalHudProcessed++;
             totalCanvasesProcessed += 9;
 
@@ -369,45 +396,48 @@ async function runBombardmentAudit() {
             assert(cappedChild.getAttribute('style').includes('blur(8px)'), 'Backdrop blur phải được khống chế về blur(8px)');
             assert.strictEqual(cappedChild.getAttribute('data-st-blur-capped'), 'true');
 
-            // Kiểm tra Throttler đã đăng ký đủ 9 canvas
+            // Kiểm tra Throttler đã đăng ký đủ 9 canvas & giữ nguyên parent window.rAF
+            assert.strictEqual(global.window.requestAnimationFrame, mockNativeRAF, 'Parent window.rAF phải giữ nguyên native');
             assert(throttler.canvasRegistry.has(canvases[0]), 'Canvas 0 phải được đăng ký trong canvasRegistry');
             assert(throttler.canvasRegistry.has(canvases[8]), 'Canvas 8 phải được đăng ký trong canvasRegistry');
 
             // -----------------------------------------------------------------
-            // D. BẮN PHÁ VIEWPORT & CHU TRÌNH ĐIỀU TỐC (0/30/60 FPS)
+            // D. BẮN PHÁ VIEWPORT & CHU TRÌNH ĐIỀU TỐC (0/30/60 FPS, Iframe-Only rAF)
             // -----------------------------------------------------------------
             // 1. Trượt khỏi Viewport (Offscreen)
             dispatchIntersectionChange(thienChuongHud, false, 0.0);
-            canvases.forEach(cv => dispatchIntersectionChange(cv, false, 0.0));
+            dispatchIntersectionChange(tensuraIframe, false, 0.0);
 
             // Xác nhận HUD đóng băng 73 animation
             assert(thienChuongHud.classList.contains('st-hud-paused'), 'HUD trượt khỏi viewport phải có class st-hud-paused');
             // Xác nhận Throttler vào chế độ 0 FPS (OFFSCREEN)
-            assert.strictEqual(throttler.getCurrentGlobalMode(), 'OFFSCREEN', 'Khi tất cả canvas ẩn, chế độ phải là OFFSCREEN');
+            assert.strictEqual(throttler.getCurrentGlobalMode(), 'OFFSCREEN', 'Khi HUD iframe ẩn, chế độ phải là OFFSCREEN');
 
-            // Gọi rAF khi offscreen -> Phải bị hoãn
+            // Gọi rAF trong iframe khi offscreen -> Phải bị hoãn, trong khi parent window.rAF chạy tự do
             let offscreenCallbackExecuted = false;
-            const rId1 = global.window.requestAnimationFrame(() => { offscreenCallbackExecuted = true; });
+            let parentRan = false;
+            tensuraIframe.contentWindow.requestAnimationFrame(() => { offscreenCallbackExecuted = true; });
+            global.window.requestAnimationFrame(() => { parentRan = true; });
             totalRafQueued++;
             triggerNextFrame(16.6);
-            assert.strictEqual(offscreenCallbackExecuted, false, 'Callback rAF khi offscreen không được thực thi (0 FPS)');
+            assert.strictEqual(offscreenCallbackExecuted, false, 'Callback rAF trong iframe khi offscreen không được thực thi (0 FPS)');
+            assert.strictEqual(parentRan, true, 'Parent window.rAF không bao giờ bị chặn');
 
             // 2. Trượt lại vào Viewport (Onscreen - Idle 30 FPS)
             dispatchIntersectionChange(thienChuongHud, true, 1.0);
-            dispatchIntersectionChange(canvases[0], true, 1.0); // 1 canvas hiển thị
+            dispatchIntersectionChange(tensuraIframe, true, 1.0);
 
             // Xác nhận HUD hồi sinh animation
             assert(!thienChuongHud.classList.contains('st-hud-paused'), 'HUD vào viewport phải gỡ class st-hud-paused');
             // Xác nhận Throttler chuyển sang IDLE (30 FPS)
-            assert.strictEqual(throttler.getCurrentGlobalMode(), 'IDLE', 'Khi có canvas hiển thị không tương tác, chế độ phải là IDLE');
+            assert.strictEqual(throttler.getCurrentGlobalMode(), 'IDLE', 'Khi iframe hiển thị không tương tác, chế độ phải là IDLE');
 
             // 3. Tương tác chuột dồn dập (Active 60 FPS)
-            canvases[0].dispatchEvent('mouseenter');
-            canvases[1].dispatchEvent('mousemove');
-            assert.strictEqual(throttler.getCurrentGlobalMode(), 'ACTIVE', 'Khi có tương tác chuột, chế độ phải là ACTIVE 60 FPS');
+            tensuraIframe.dispatchEvent('mouseenter');
+            assert.strictEqual(throttler.getCurrentGlobalMode(), 'ACTIVE', 'Khi có tương tác chuột vào iframe, chế độ phải là ACTIVE 60 FPS');
 
             let activeCallbackExecuted = false;
-            const rId2 = global.window.requestAnimationFrame(() => { activeCallbackExecuted = true; });
+            tensuraIframe.contentWindow.requestAnimationFrame(() => { activeCallbackExecuted = true; });
             totalRafQueued++;
             triggerNextFrame(16.6);
             assert.strictEqual(activeCallbackExecuted, true, 'Callback rAF ở 60 FPS phải được thực thi ngay trong frame tiếp theo');
@@ -431,7 +461,7 @@ async function runBombardmentAudit() {
             // -----------------------------------------------------------------
             // F. UNMOUNT KHỎI DOM (MÔ PHỎNG VIRTUAL SCROLLER / SWIPE TIN NHẮN)
             // -----------------------------------------------------------------
-            dispatchDomMutation(mockChat, [], [thienChuongHud, tensuraContainer]);
+            dispatchDomMutation(mockChat, [], [thienChuongHud, tensuraIframe]);
 
             // Xác nhận dọn dẹp sạch sẽ
             assert(!compositor.observedContainers.has(thienChuongHud), 'HUD gỡ khỏi DOM phải được hủy theo dõi khỏi observedContainers');

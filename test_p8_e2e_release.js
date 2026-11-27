@@ -342,13 +342,13 @@ async function executeP8Suite() {
     // -------------------------------------------------------------------------
     // TEST 1: Khởi động toàn bộ Suite 6 lá chắn
     // -------------------------------------------------------------------------
-    await runTest('Khởi động toàn bộ Suite 6 lá chắn (WASM Vault, Interceptor, Scroller, Lazy Mounter, Compositor Guard, Canvas Throttler)', async () => {
+    await runTest('Khởi động toàn bộ Suite (WASM Vault, Interceptor, Scroller, UnifiedObserver, Compositor Guard, Canvas Throttler)', async () => {
         // Nạp index.js từ thư mục root (Unified ESM Root)
         const indexModule = await import(toUrl(path.join(rootDir, 'index.js')));
 
         assert(indexModule.initExtension, 'Phải export initExtension');
         assert(indexModule.VirtualScroller, 'Phải export VirtualScroller');
-        assert(indexModule.IframeLazyMounter, 'Phải export IframeLazyMounter');
+        assert(indexModule.UnifiedChatObserver, 'Phải export UnifiedChatObserver');
         assert(indexModule.ProxyVariableGuard, 'Phải export ProxyVariableGuard');
         assert(indexModule.CssCompositorGuard, 'Phải export CssCompositorGuard');
         assert(indexModule.CanvasThrottler, 'Phải export CanvasThrottler');
@@ -365,7 +365,7 @@ async function executeP8Suite() {
 
         const stats = api.getStats();
         console.log(`\n       - WASM Core Ready: ${stats.wasmReady}`);
-        console.log(`       - 6 Lá Chắn Active: Scroller=${stats.isScrollerEnabled}, Interceptor=${stats.isInterceptorEnabled}, Lazy=${stats.isLazyMounterEnabled}, Compositor=${stats.isCompositorGuardEnabled}, Canvas=${stats.isCanvasThrottlerEnabled}`);
+        console.log(`       - Lá Chắn Active: Scroller=${stats.isScrollerEnabled}, Interceptor=${stats.isInterceptorEnabled}, UnifiedObserver=${Boolean(stats.unifiedObserverStats && stats.unifiedObserverStats.active)}, Compositor=${stats.isCompositorGuardEnabled}, Canvas=${stats.isCanvasThrottlerEnabled}`);
         assert.strictEqual(stats.isCompositorGuardEnabled, true);
         assert.strictEqual(stats.isCanvasThrottlerEnabled, true);
     });
@@ -462,46 +462,75 @@ async function executeP8Suite() {
     });
 
     // -------------------------------------------------------------------------
-    // TEST 4: Kiểm thử Thẻ Tensura++ (9 Canvas Adaptive Throttling 0/30/60 FPS)
+    // TEST 4: Kiểm thử Thẻ Tensura++ (9 Canvas Adaptive Throttling 0/30/60 FPS, Iframe-Only rAF)
     // -------------------------------------------------------------------------
-    await runTest('Kiểm thử thẻ Tensura++ (9 Canvas): Điều tốc 3 tầng 0/30/60 FPS đúng chu kỳ', async () => {
+    await runTest('Kiểm thử thẻ Tensura++ (9 Canvas trong HUD iframe): Điều tốc 3 tầng 0/30/60 FPS, không bọc window.rAF', async () => {
         const api = global.window.__ST_RUST_ACCELERATOR;
         const throttler = api.canvasThrottler;
 
-        // Tạo container chứa 9 canvas của Tensura++
+        assert.strictEqual(global.window.requestAnimationFrame, mockNativeRAF, 'Parent window.requestAnimationFrame phải giữ nguyên 100% native');
+
+        const tensuraIframe = new MockElement('iframe', 'TH-message--9--0');
+        tensuraIframe.setAttribute('srcdoc', '<html><body></body></html>');
+        const iHtml = new MockElement('html');
+        const iHead = new MockElement('head');
+        const iBody = new MockElement('body');
+        iHtml.appendChild(iHead);
+        iHtml.appendChild(iBody);
+
         const tensuraContainer = new MockElement('div', 'tensura-hud', 'tensura-game-hud');
-        const canvases = [];
         for (let i = 0; i < 9; i++) {
             const cv = new MockElement('canvas', `tensura-canvas-${i}`);
             tensuraContainer.appendChild(cv);
-            canvases.push(cv);
         }
-        mockChat.appendChild(tensuraContainer);
+        iBody.appendChild(tensuraContainer);
 
-        // Kích hoạt đăng ký canvas
-        canvases.forEach(cv => throttler.registerCanvas(cv));
-        assert.strictEqual(throttler.canvasRegistry.size, 9, 'Phải theo dõi đủ 9 canvas');
+        const iWin = {
+            requestAnimationFrame: mockNativeRAF,
+            cancelAnimationFrame: mockNativeCAF,
+            document: null,
+        };
+        const iDoc = {
+            URL: 'about:srcdoc',
+            defaultView: iWin,
+            documentElement: iHtml,
+            head: iHead,
+            body: iBody,
+            createElement: (tag) => new MockElement(tag),
+            querySelectorAll: (sel) => iHtml.querySelectorAll(sel),
+            addEventListener: (evt, h) => iBody.addEventListener(evt, h),
+            removeEventListener: (evt, h) => iBody.removeEventListener(evt, h),
+        };
+        iWin.document = iDoc;
+        tensuraIframe.contentWindow = iWin;
+        tensuraIframe.contentDocument = iDoc;
+        mockChat.appendChild(tensuraIframe);
 
-        // TẦNG 0 FPS: Toàn bộ canvas trượt khỏi viewport
-        canvases.forEach(cv => throttler.intersectionObserver.triggerChange(cv, false, 0.0));
+        throttler.attachToIframe(tensuraIframe);
+        assert.strictEqual(throttler.canvasRegistry.size, 9, 'Phải theo dõi đủ 9 canvas bên trong HUD iframe');
+
+        // TẦNG 0 FPS: HUD iframe trượt khỏi viewport
+        throttler.intersectionObserver.triggerChange(tensuraIframe, false, 0.0);
         assert.strictEqual(throttler.getCurrentGlobalMode(), 'OFFSCREEN');
 
         let renderExecuted = false;
-        global.window.requestAnimationFrame(() => { renderExecuted = true; });
+        let parentExecuted = false;
+        tensuraIframe.contentWindow.requestAnimationFrame(() => { renderExecuted = true; });
+        global.window.requestAnimationFrame(() => { parentExecuted = true; });
 
-        // Chạy frame khi đang offscreen
         triggerNextFrame(16.6);
-        assert.strictEqual(renderExecuted, false, 'Khi offscreen (0 FPS), frame phải bị hoãn');
+        assert.strictEqual(renderExecuted, false, 'Khi iframe offscreen (0 FPS), frame trong iframe phải bị hoãn');
+        assert.strictEqual(parentExecuted, true, 'Parent window.rAF trang chính vẫn phải chạy tự do 100%');
 
-        // TẦNG 30 FPS: 1 canvas trượt vào viewport (Idle ambient)
-        throttler.intersectionObserver.triggerChange(canvases[0], true, 1.0);
+        // TẦNG 30 FPS: HUD iframe trượt vào viewport (Idle ambient)
+        throttler.intersectionObserver.triggerChange(tensuraIframe, true, 1.0);
         assert.strictEqual(throttler.getCurrentGlobalMode(), 'IDLE');
 
-        // TẦNG 60 FPS: Người dùng rê chuột/click vào canvas
-        canvases[0].dispatchEvent('mouseenter');
+        // TẦNG 60 FPS: Người dùng rê chuột/click vào HUD iframe
+        tensuraIframe.dispatchEvent('mouseenter');
         assert.strictEqual(throttler.getCurrentGlobalMode(), 'ACTIVE');
 
-        console.log(`\n       - 9 Canvas Tensura++ chuyển đổi mượt mà 3 tầng: 0 FPS (Offscreen) -> 30 FPS (Idle) -> 60 FPS (Active 3s)!`);
+        console.log(`\n       - 9 Canvas Tensura++ (Iframe-Only rAF) chuyển đổi mượt mà 3 tầng: 0 FPS -> 30 FPS -> 60 FPS!`);
     });
 
     // -------------------------------------------------------------------------
@@ -564,12 +593,13 @@ async function executeP8Suite() {
             console.log(`\n       - Kiểm tra git status hoàn tất.`);
         }
 
+        assert(fs.existsSync(path.join(rootDir, 'unified-chat-observer.js')), 'unified-chat-observer.js phải tồn tại ở rootDir');
+
         // Kiểm tra file extension trong ST đã đồng bộ đầy đủ
         const requiredFiles = [
             'manifest.json',
             'index.js',
             'dom-virtual-scroller.js',
-            'iframe-lazy-mounter.js',
             'proxy-variable-guard.js',
             'css-compositor-guard.js',
             'canvas-throttler.js',

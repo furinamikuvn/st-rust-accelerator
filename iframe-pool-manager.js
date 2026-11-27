@@ -595,6 +595,8 @@ class IframePoolManager {
         this.hoister = options.hoister || null;
         this.compositorGuard = options.compositorGuard || null;
         this.canvasThrottler = options.canvasThrottler || null;
+        this.unifiedObserver = options.unifiedObserver || null;
+        this.unifiedUnsubscribe = null;
 
         this.isEnabled = true;
         this.container = null;
@@ -647,10 +649,40 @@ class IframePoolManager {
         }
 
         this.initIntersectionObserver();
-        this.initMutationObserver();
+        if (this.unifiedObserver && typeof this.unifiedObserver.subscribe === 'function') {
+            if (!this.unifiedUnsubscribe) {
+                this.unifiedUnsubscribe = this.unifiedObserver.subscribe('iframe-pool-manager', (batch) => {
+                    this.handleUnifiedBatch(batch);
+                });
+            }
+        } else {
+            this.initMutationObserver();
+        }
         this.initScrollObserver();
         this.scanExistingIframes();
         this.reconcilePool();
+    }
+
+    handleUnifiedBatch(batch) {
+        if (!this.isEnabled || !batch) return;
+        if (batch.chatCleared) {
+            this.clearSnapshots();
+            return;
+        }
+        let changed = false;
+        if (Array.isArray(batch.addedIframes)) {
+            for (const iframe of batch.addedIframes) {
+                if (this.registerLiveIframe(iframe)) changed = true;
+            }
+        }
+        if (Array.isArray(batch.removedIframes)) {
+            for (const iframe of batch.removedIframes) {
+                if (this._forgetLiveIframe(iframe)) changed = true;
+            }
+        }
+        if (changed) {
+            this.scheduleReconcile();
+        }
     }
 
     initIntersectionObserver() {
@@ -1517,6 +1549,10 @@ class IframePoolManager {
 
     destroy() {
         this.isEnabled = false;
+        if (this.unifiedUnsubscribe) {
+            this.unifiedUnsubscribe();
+            this.unifiedUnsubscribe = null;
+        }
         if (this.mutationObserver) {
             this.mutationObserver.disconnect();
             this.mutationObserver = null;
