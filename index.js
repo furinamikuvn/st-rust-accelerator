@@ -95,6 +95,7 @@ let wrappedFetchFn = null;
 let initExtensionPromise = null;
 const hookedEventSources = new WeakSet();
 let pointerPrehydrateInstalled = false;
+let activeChatKeyTracked = '';
 
 const GEAR_STATUS_URL = '/api/plugins/st-rust-accelerator/status';
 const GEAR_CHARACTERS_ALL_FAST_URL = '/api/plugins/st-rust-accelerator/characters-all-fast';
@@ -873,6 +874,20 @@ async function processLoadedChatResponse(response, chatKey, { allowPrune = true 
     return response;
 }
 
+async function enforceSingleActiveChatHeap(nextChatKey, activeAvatar = '') {
+    const normalizedKey = String(nextChatKey || '').trim();
+    if (normalizedKey && activeChatKeyTracked && normalizedKey !== activeChatKeyTracked) {
+        if (iframePoolInstance) {
+            iframePoolInstance.clearSnapshots();
+        }
+    }
+    const res = await rehydrationGuard.enforceSingleActiveChat(normalizedKey, { activeAvatar });
+    if (normalizedKey) {
+        activeChatKeyTracked = normalizedKey;
+    }
+    return res;
+}
+
 async function handleChatGetResponse(fetchCtx, args, init) {
     if (scrollerInstance) scrollerInstance.beginChatLoad();
     if (iframePoolInstance) iframePoolInstance.clearSnapshots();
@@ -882,6 +897,8 @@ async function handleChatGetResponse(fetchCtx, args, init) {
     const chatKey = reqBody
         ? `${reqBody.avatar_url || reqBody.ch_name || ''}::${reqBody.file_name || ''}`
         : 'active_chat';
+
+    await enforceSingleActiveChatHeap(chatKey, avatarUrl).catch(() => {});
 
     const hydrateCharPromise = avatarUrl
         ? ensureActiveCharacterHydrated(avatarUrl).catch(() => false)
@@ -902,6 +919,8 @@ async function handleGroupChatGetResponse(fetchCtx, args, init) {
     const reqBody = tryParseJsonBody(init && init.body);
     const chatId = reqBody && reqBody.id ? String(reqBody.id) : '';
     const chatKey = chatId ? `group::${chatId}` : 'active_chat';
+
+    await enforceSingleActiveChatHeap(chatKey, '').catch(() => {});
 
     const hydrateGroupPromise = ensureGroupMembersHydrated(chatId || null).catch(() => false);
     const [response] = await Promise.all([
@@ -1362,9 +1381,9 @@ function updateTelemetryUI() {
     }
 
     if (elWorldbook) {
-        const scanMs = Number(wbStats.lastScanMs || 0).toFixed(2);
+        const scanMs = Number(wbStats.lastPreFilterMs || wbStats.lastScanMs || 0).toFixed(2);
         elWorldbook.textContent =
-            `Pre-warm API ${wbStats.cachedWorldbooks || 0} worlds (${wbStats.totalScans || 0} scans, ${scanMs} ms; core checkWorldInfo giữ nguyên) | ` +
+            `Pre-Filter ${wbStats.preFilterRuns || 0} runs (skipped ${wbStats.preFilterSkippedEntries || 0} entries, ${scanMs} ms) | ` +
             `Tokens ${tcStats.cacheHits || 0} hits / ${tcStats.singleflightCoalesced || 0} coalesced`;
     }
 
@@ -1759,6 +1778,78 @@ function installExtensionReadHooks() {
     }
 }
 
+function resolveActiveChatKeyAndAvatar(ctx) {
+    if (!ctx || typeof ctx !== 'object') {
+        return { chatKey: rehydrationGuard.latestChatKey || '', activeAvatar: '' };
+    }
+    const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
+    const chid = Number(ctx.characterId);
+    const activeChar = Number.isInteger(chid) && chid >= 0 ? chars[chid] : null;
+    const activeAvatar = activeChar ? rehydrationGuard.getCharacterKey(activeChar) : '';
+    if (ctx.groupId) {
+        return { chatKey: `group::${ctx.groupId}`, activeAvatar };
+    }
+    const chatId = ctx.chatId ? String(ctx.chatId).replace(/\.jsonl$/i, '').trim() : '';
+    const chatKey = activeAvatar && chatId
+        ? `${activeAvatar}::${chatId}`
+        : (rehydrationGuard.latestChatKey || '');
+    return { chatKey, activeAvatar };
+}
+
+function buildWorldInfoPrefilterOptions(ctx) {
+    if (!ctx || typeof ctx !== 'object') return {};
+    const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
+    const messages = [];
+    for (let i = chat.length - 1; i >= 0 && messages.length < 1000; i--) {
+        const m = chat[i];
+        messages.push(m && typeof m.mes === 'string' ? m.mes : '');
+    }
+
+    const wi = ctx.worldInfoSettings && typeof ctx.worldInfoSettings === 'object'
+        ? ctx.worldInfoSettings
+        : {};
+    const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
+    const chid = Number(ctx.characterId);
+    const activeChar = Number.isInteger(chid) && chid >= 0 ? chars[chid] : null;
+    const charData = (activeChar && activeChar.data) || activeChar || {};
+    const personaDesc = ctx.powerUserSettings && typeof ctx.powerUserSettings.persona_description === 'string'
+        ? ctx.powerUserSettings.persona_description
+        : '';
+
+    const globalScanData = {
+        personaDescription: personaDesc,
+        characterDescription: String(charData.description || activeChar?.description || ''),
+        characterPersonality: String(charData.personality || activeChar?.personality || ''),
+        characterDepthPrompt: String(charData.extensions?.depth_prompt?.prompt || ''),
+        scenario: String(charData.scenario || activeChar?.scenario || ''),
+        creatorNotes: String(charData.creator_notes || activeChar?.creator_notes || ''),
+    };
+
+    const injectBuffer = [];
+    if (ctx.extensionPrompts && typeof ctx.extensionPrompts === 'object') {
+        for (const k of Object.keys(ctx.extensionPrompts)) {
+            const p = ctx.extensionPrompts[k];
+            if (p && p.scan && typeof p.value === 'string' && p.value) {
+                injectBuffer.push(p.value);
+            }
+        }
+    }
+
+    return {
+        messages,
+        scanDepth: wi.world_info_depth ?? ctx.world_info_depth ?? 4,
+        recursive: wi.world_info_recursive ?? ctx.world_info_recursive ?? true,
+        maxRecursionSteps: wi.world_info_max_recursion_steps ?? ctx.world_info_max_recursion_steps ?? 16,
+        caseSensitive: wi.world_info_case_sensitive ?? ctx.world_info_case_sensitive ?? false,
+        matchWholeWords: wi.world_info_match_whole_words ?? ctx.world_info_match_whole_words ?? false,
+        minActivations: wi.world_info_min_activations ?? ctx.world_info_min_activations ?? 0,
+        substituteParams: typeof ctx.substituteParams === 'function' ? ctx.substituteParams : undefined,
+        globalScanData,
+        globalScanDataProvided: Boolean(activeChar || personaDesc),
+        injectBuffer,
+    };
+}
+
 function installEventSourceHooks(explicitEv = null) {
     installPointerPrehydrate();
     installExtensionReadHooks();
@@ -1786,7 +1877,13 @@ function installEventSourceHooks(explicitEv = null) {
 
         subscribeFirst(wiLoadedEvent, async (payload) => {
             await ensureCurrentSelectionHydrated();
-            worldbookFastScanner.warmFromLoadedEvent(payload);
+            const activeCtx = getActiveStContext();
+            const preOpts = buildWorldInfoPrefilterOptions(activeCtx);
+            if (Array.isArray(preOpts.messages) && preOpts.messages.length > 0) {
+                worldbookFastScanner.prefilterLoadedEntries(payload, preOpts);
+            } else {
+                worldbookFastScanner.warmFromLoadedEvent(payload);
+            }
         });
 
         subscribeFirst(generationStartedEvent, async () => {
@@ -1807,6 +1904,9 @@ function installEventSourceHooks(explicitEv = null) {
 
         subscribeFirst(chatChangedEvent, async () => {
             installExtensionReadHooks();
+            const activeCtx = getActiveStContext();
+            const { chatKey, activeAvatar } = resolveActiveChatKeyAndAvatar(activeCtx);
+            await enforceSingleActiveChatHeap(chatKey, activeAvatar).catch(() => {});
             await Promise.all([
                 ensureCurrentSelectionHydrated(),
                 warmActiveChatColdReads().catch(() => false),
@@ -1818,6 +1918,9 @@ function installEventSourceHooks(explicitEv = null) {
 
         subscribeFirst(chatLoadedEvent, async () => {
             installExtensionReadHooks();
+            const activeCtx = getActiveStContext();
+            const { chatKey, activeAvatar } = resolveActiveChatKeyAndAvatar(activeCtx);
+            await enforceSingleActiveChatHeap(chatKey, activeAvatar).catch(() => {});
             await Promise.all([
                 ensureCurrentSelectionHydrated(),
                 warmActiveChatColdReads().catch(() => false),
@@ -1978,6 +2081,7 @@ async function initExtension() {
                 ensureGroupMembersHydrated,
                 ensureCurrentSelectionHydrated,
                 warmActiveChatColdReads,
+                enforceSingleActiveChatHeap,
                 installExtensionReadHooks,
                 installEventSourceHooks,
                 buildMatcher: buildWorldbookMatcher,

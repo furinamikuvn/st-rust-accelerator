@@ -2759,7 +2759,13 @@ export function createVaultWorkerRuntime(overrides = {}) {
                         return wrapOk({ evicted: false, freedBytes: 0, compactedFiles: 0 });
                     }
                     const oldHashes = manifest.chats[chatKey].hashes || [];
+                    for (let i = 0; i < oldHashes.length; i++) {
+                        hotBlobCache.delete(oldHashes[i]);
+                    }
                     delete manifest.chats[chatKey];
+                    if (Object.keys(manifest.chats).length === 0) {
+                        hotBlobCache.clear();
+                    }
                     if (manifest.lru && manifest.lru.chats) {
                         delete manifest.lru.chats[chatKey];
                     }

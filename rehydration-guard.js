@@ -11,7 +11,7 @@ const STRIPPED_SENTINEL = '__ST_RUST_STRIPPED__';
 const UNSET_SENTINEL = '__@@UNSET@@__';
 const MERGE_CONTROL_KEYS = new Set(['avatar', 'avatars', 'filter', 'json_data']);
 const DEFAULT_MAX_CACHE_BYTES = 8 * 1024 * 1024;
-const DEFAULT_MAX_CHATS = 5;
+const DEFAULT_MAX_CHATS = 1;
 
 function debugLog(message, ...args) {
     if (typeof window !== 'undefined' && window.__ST_RUST_DEBUG) {
@@ -210,6 +210,9 @@ class RehydrationGuard {
             warmReadHydrations: 0,
             warmReadCacheHits: 0,
             warmChatVariablesHydrated: 0,
+            singleChatEvictions: 0,
+            singleChatFreedWarmBytes: 0,
+            singleChatEvictedVaultChats: 0,
         };
     }
 
@@ -312,6 +315,89 @@ class RehydrationGuard {
             lastRes = await this.evictChat(k);
         }
         return lastRes;
+    }
+
+    /**
+     * Strict Single-Active-Chat Heap Discipline (D36 / P21):
+     * Immediately reclaims `chatCache`, `warmReadCache`, Worker Ring Arena chat entries,
+     * and non-active character LRU caches whenever the user switches to a different chat.
+     *
+     * @param {string} activeChatKey
+     * @param {Object} [options={}]
+     * @returns {Promise<{ activeChatKey: string, evictedChats: number, freedWarmBytes: number, evictedVaultChats: number }>}
+     */
+    async enforceSingleActiveChat(activeChatKey, options = {}) {
+        const keepKey = String(activeChatKey || '').trim();
+        let evictedChats = 0;
+        let freedWarmBytes = 0;
+        let evictedVaultChats = 0;
+
+        for (const k of Array.from(this.chatCache.keys())) {
+            if (keepKey && k === keepKey) continue;
+            this.chatCache.delete(k);
+            evictedChats++;
+        }
+
+        const keepPrefix = keepKey ? `${keepKey}::` : '';
+        for (const [warmKey, entry] of Array.from(this.warmReadCache.entries())) {
+            if (keepPrefix && warmKey.startsWith(keepPrefix)) continue;
+            this.warmReadCache.delete(warmKey);
+            if (entry && entry.bytes) {
+                this.warmReadCacheBytes = Math.max(0, this.warmReadCacheBytes - entry.bytes);
+                freedWarmBytes += entry.bytes;
+            }
+        }
+
+        const oldVaultKeys = [];
+        for (const k of Array.from(this.knownStrippedChats)) {
+            if (keepKey && k === keepKey) continue;
+            this.knownStrippedChats.delete(k);
+            oldVaultKeys.push(k);
+        }
+
+        if (options.evictVault !== false && this.vaultClient && typeof this.vaultClient.evictChat === 'function') {
+            for (const oldKey of oldVaultKeys) {
+                try {
+                    const res = await this.vaultClient.evictChat(oldKey);
+                    if (res && res.evicted) evictedVaultChats++;
+                } catch (_) {}
+            }
+        }
+
+        const activeAvatar = String(options.activeAvatar || '').trim();
+        if (activeAvatar) {
+            for (const [av, entry] of Array.from(this.characterCache.entries())) {
+                if (av !== activeAvatar) {
+                    this.characterCache.delete(av);
+                    if (entry) {
+                        this.currentCacheBytes = Math.max(0, this.currentCacheBytes - entry.byteLength);
+                    }
+                }
+            }
+            for (const av of Array.from(this.hydratedColdPathsByAvatar.keys())) {
+                if (av !== activeAvatar) {
+                    this.hydratedColdPathsByAvatar.delete(av);
+                }
+            }
+            this.activeHydratedAvatar = activeAvatar;
+        }
+
+        if (keepKey) {
+            this.latestChatKey = keepKey;
+        }
+
+        if (evictedChats > 0 || freedWarmBytes > 0 || evictedVaultChats > 0) {
+            this.stats.singleChatEvictions++;
+            this.stats.singleChatFreedWarmBytes += freedWarmBytes;
+            this.stats.singleChatEvictedVaultChats += evictedVaultChats;
+        }
+
+        return {
+            activeChatKey: keepKey,
+            evictedChats,
+            freedWarmBytes,
+            evictedVaultChats,
+        };
     }
 
     /**

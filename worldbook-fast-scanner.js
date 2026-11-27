@@ -421,6 +421,12 @@ export class WorldbookFastScanner {
             totalScanTimeMs: 0,
             lastCompileMs: 0,
             lastScanMs: 0,
+            preFilterRuns: 0,
+            preFilterTotalEntries: 0,
+            preFilterKeptEntries: 0,
+            preFilterSkippedEntries: 0,
+            lastPreFilterMs: 0,
+            lastPreFilterSkipped: 0,
         };
     }
 
@@ -771,6 +777,7 @@ export class WorldbookFastScanner {
         const startDepth = Number(options.startDepth ?? 0);
         const injectBuffer = Array.isArray(options.injectBuffer) ? options.injectBuffer : [];
         const recurseBuffer = Array.isArray(options.recurseBuffer) ? [...options.recurseBuffer] : [];
+        const conservativeNegativeSecondary = Boolean(options.conservativeNegativeSecondary);
 
         const depthBuffer = [];
         for (let d = 0; d < MAX_SCAN_DEPTH && d < messages.length; d++) {
@@ -898,16 +905,21 @@ export class WorldbookFastScanner {
                         regexTested
                     );
                     if (!primaryHit) continue;
-                    if (item.hasSecondaryKeys && !this._checkSecondary(
-                        item.secondary,
-                        item.selectiveLogic,
-                        haystack,
-                        lowerHaystack,
-                        compiled,
-                        epoch,
-                        regexTested
-                    )) {
-                        continue;
+                    if (item.hasSecondaryKeys) {
+                        const isNegLogic =
+                            item.selectiveLogic === WORLD_INFO_LOGIC.NOT_ALL ||
+                            item.selectiveLogic === WORLD_INFO_LOGIC.NOT_ANY;
+                        if (!(conservativeNegativeSecondary && isNegLogic) && !this._checkSecondary(
+                            item.secondary,
+                            item.selectiveLogic,
+                            haystack,
+                            lowerHaystack,
+                            compiled,
+                            epoch,
+                            regexTested
+                        )) {
+                            continue;
+                        }
                     }
                     newlyActivated.push(item);
                     activatedMap.set(item.uid, item.entry);
@@ -1009,6 +1021,173 @@ export class WorldbookFastScanner {
             ...this.stats,
             cachedWorldbooks: this.compiledCache.size,
             wordBoundaryMode: this.wordBoundaryMode,
+        };
+    }
+
+    /**
+     * Checks whether an entry MUST always be kept during `WORLDINFO_ENTRIES_LOADED` pre-filtering
+     * (constant, vectorized, active timed effects capability, probability < 100, `@@activate`,
+     * or missing global scan context).
+     *
+     * @param {Object} entry
+     * @param {string[]} decorators
+     * @param {boolean} globalScanDataProvided
+     * @returns {{ alwaysKeep: boolean, deterministic: boolean }}
+     */
+    _classifyAlwaysKeep(entry, decorators, globalScanDataProvided) {
+        if (!entry) return { alwaysKeep: false, deterministic: false };
+        if (Array.isArray(decorators) && decorators.includes('@@activate')) {
+            return { alwaysKeep: true, deterministic: true };
+        }
+        if (entry.constant) {
+            return { alwaysKeep: true, deterministic: true };
+        }
+        if (entry.vectorized || (entry.extensions && entry.extensions.vectorized)) {
+            return { alwaysKeep: true, deterministic: false };
+        }
+        if (Number(entry.sticky || 0) > 0 || Number(entry.cooldown || 0) > 0 || Number(entry.delay || 0) > 0) {
+            return { alwaysKeep: true, deterministic: false };
+        }
+        const prob = entry.probability !== undefined ? Number(entry.probability) : 100;
+        if ((entry.useProbability && prob < 100) || prob < 100) {
+            return { alwaysKeep: true, deterministic: false };
+        }
+        if (!globalScanDataProvided && computeScanFieldMask(entry) !== 0) {
+            return { alwaysKeep: true, deterministic: false };
+        }
+        return { alwaysKeep: false, deterministic: false };
+    }
+
+    /**
+     * Active Pre-Filter hook for SillyTavern `WORLDINFO_ENTRIES_LOADED` (`world-info.js:4492`).
+     * Computes the full Aho-Corasick + Recursive Closure across `{ globalLore, characterLore,
+     * chatLore, personaLore }`, preserves 100% of `constant`, `vectorized`, `timedEffects`,
+     * `probability < 100`, `@@activate`, and recursively reachable entries, and marks unreachable
+     * entries as `disable: true` on shallow per-bucket clones (never mutating cached worldbook objects).
+     *
+     * @param {Object} eventPayload
+     * @param {Object} [options={}]
+     * @returns {{ bypassed: boolean, total: number, kept: number, skipped: number, preFilterMs: number }}
+     */
+    prefilterLoadedEntries(eventPayload, options = {}) {
+        const t0 = performance.now();
+        if (!eventPayload || typeof eventPayload !== 'object') {
+            return { bypassed: true, total: 0, kept: 0, skipped: 0, preFilterMs: 0 };
+        }
+        if (Number(options.minActivations || 0) > 0) {
+            return { bypassed: true, total: 0, kept: 0, skipped: 0, preFilterMs: 0 };
+        }
+        const messages = Array.isArray(options.messages) ? options.messages : null;
+        if (!messages || messages.length === 0) {
+            return { bypassed: true, total: 0, kept: 0, skipped: 0, preFilterMs: 0 };
+        }
+
+        const bucketNames = ['chatLore', 'personaLore', 'globalLore', 'characterLore'];
+        let totalActive = 0;
+        for (const b of bucketNames) {
+            const arr = eventPayload[b];
+            if (!Array.isArray(arr)) continue;
+            for (let i = 0; i < arr.length; i++) {
+                const e = arr[i];
+                if (e && !e.disable && e.enabled !== false) totalActive++;
+            }
+        }
+        if (totalActive === 0) {
+            return { bypassed: false, total: 0, kept: 0, skipped: 0, preFilterMs: 0 };
+        }
+
+        const compiled = this.warmFromLoadedEvent(eventPayload, {
+            caseSensitive: options.caseSensitive,
+            matchWholeWords: options.matchWholeWords,
+            substituteParams: options.substituteParams,
+            macroStamp: options.macroStamp,
+        });
+        if (!compiled) {
+            return { bypassed: true, total: totalActive, kept: totalActive, skipped: 0, preFilterMs: 0 };
+        }
+
+        const globalScanDataProvided = options.globalScanDataProvided === true;
+        const keptEntries = new Set();
+        const deterministicRecurse = [];
+        const uncertainRecurse = [];
+
+        for (let i = 0; i < compiled.compiledEntries.length; i++) {
+            const item = compiled.compiledEntries[i];
+            const cls = this._classifyAlwaysKeep(item.entry, item.decorators, globalScanDataProvided);
+            if (!cls.alwaysKeep) continue;
+            keptEntries.add(item.entry);
+            if (!item.entry.preventRecursion && item.entry.content) {
+                const body = parseDecorators(item.entry.content)[1] || item.entry.content;
+                if (cls.deterministic) {
+                    deterministicRecurse.push(body);
+                } else {
+                    uncertainRecurse.push(body);
+                }
+            }
+        }
+
+        const baseScanOpts = {
+            scanDepth: options.scanDepth,
+            globalScanData: options.globalScanData,
+            injectBuffer: options.injectBuffer,
+            recursive: options.recursive !== false,
+            maxRecursionSteps: options.maxRecursionSteps ?? 16,
+            scanState: SCAN_STATE.INITIAL,
+        };
+
+        // Pass 1: Exact deterministic closure (chat + constant/@@activate entries)
+        const detRes = this.scanMessages(compiled, messages, {
+            ...baseScanOpts,
+            recurseBuffer: deterministicRecurse,
+        });
+        for (let i = 0; i < detRes.entries.length; i++) {
+            keptEntries.add(detRes.entries[i]);
+        }
+
+        // Pass 2: Upper-bound closure when uncertain entries (probability<100 / timedEffects / vectorized) exist
+        if (uncertainRecurse.length > 0 && options.recursive !== false) {
+            const upperRes = this.scanMessages(compiled, messages, {
+                ...baseScanOpts,
+                recurseBuffer: [...deterministicRecurse, ...uncertainRecurse],
+                conservativeNegativeSecondary: true,
+            });
+            for (let i = 0; i < upperRes.entries.length; i++) {
+                keptEntries.add(upperRes.entries[i]);
+            }
+        }
+
+        // Non-mutating shallow-clone disable on unreachable entries
+        let kept = 0;
+        let skipped = 0;
+        for (const b of bucketNames) {
+            const arr = eventPayload[b];
+            if (!Array.isArray(arr)) continue;
+            for (let i = 0; i < arr.length; i++) {
+                const entry = arr[i];
+                if (!entry || entry.disable === true || entry.enabled === false) continue;
+                if (!keptEntries.has(entry)) {
+                    arr[i] = { ...entry, disable: true };
+                    skipped++;
+                } else {
+                    kept++;
+                }
+            }
+        }
+
+        const preFilterMs = performance.now() - t0;
+        this.stats.preFilterRuns++;
+        this.stats.preFilterTotalEntries += totalActive;
+        this.stats.preFilterKeptEntries += kept;
+        this.stats.preFilterSkippedEntries += skipped;
+        this.stats.lastPreFilterMs = preFilterMs;
+        this.stats.lastPreFilterSkipped = skipped;
+
+        return {
+            bypassed: false,
+            total: totalActive,
+            kept,
+            skipped,
+            preFilterMs,
         };
     }
 }
