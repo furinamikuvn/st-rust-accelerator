@@ -46,6 +46,7 @@ import { UnifiedChatObserver } from './unified-chat-observer.js';
 import { VirtualScroller } from './dom-virtual-scroller.js';
 import { CssCompositorGuard } from './css-compositor-guard.js';
 import { CanvasThrottler } from './canvas-throttler.js';
+import { IframeAssetHoister } from './iframe-asset-hoister.js';
 
 const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
@@ -1229,18 +1230,31 @@ async function runScenario5() {
         const guard = new RehydrationGuard({ vaultClient: client });
         try {
             assert.equal(await client.ensureReady(), true);
+            const rawBook = {
+                entries: [{ uid: 1, key: ['dragon'], content: 'L'.repeat(640) }],
+            };
             const rawScripts = {
                 scripts: [{ id: 'mvu_core', name: 'MVU Core', content: 'S'.repeat(640) }],
                 variables: { hp: 100 },
             };
+            const rawRegex = [
+                { id: 'rx_1', findRegex: '/foo/g', replaceString: 'R'.repeat(640) },
+            ];
             const charListRes = new Response(JSON.stringify([{
                 name: 'Hero',
                 avatar: 'Hero.png',
                 shallow: false,
-                json_data: JSON.stringify({ data: { name: 'Hero', extensions: { tavern_helper: rawScripts } } }),
+                json_data: JSON.stringify({
+                    data: {
+                        name: 'Hero',
+                        character_book: rawBook,
+                        extensions: { tavern_helper: rawScripts, regex_scripts: rawRegex },
+                    },
+                }),
                 data: {
                     name: 'Hero',
-                    extensions: { tavern_helper: rawScripts },
+                    character_book: rawBook,
+                    extensions: { tavern_helper: rawScripts, regex_scripts: rawRegex },
                 },
             }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
 
@@ -1254,20 +1268,23 @@ async function runScenario5() {
             });
             const [charObj] = await scrubbedRes.json();
             guard.registerKnownStrippedAvatars(['Hero.png'], true);
-            assert.equal(charObj.data.extensions.tavern_helper, '__ST_RUST_STRIPPED__');
+            assert.equal(charObj.data.character_book, '__ST_RUST_STRIPPED__');
 
             charObj.shallow = false;
             assert.equal(await guard.hydrateCharacterColdFields(charObj), true);
+            assert.deepEqual(charObj.data.character_book, rawBook);
             assert.deepEqual(charObj.data.extensions.tavern_helper, rawScripts);
             assert.equal(charObj.shallow, false);
 
             assert.equal(guard.reStripCharacterColdFields(charObj), true);
-            assert.equal(charObj.data.extensions.tavern_helper, '__ST_RUST_STRIPPED__');
+            assert.equal(charObj.data.character_book, '__ST_RUST_STRIPPED__', 'reStripCharacterColdFields still strips character_book');
+            assert.deepEqual(charObj.data.extensions.tavern_helper, rawScripts, 'D41: reStripCharacterColdFields must NEVER strip tavern_helper');
+            assert.deepEqual(charObj.data.extensions.regex_scripts, rawRegex, 'D41: reStripCharacterColdFields must NEVER strip regex_scripts');
             assert.equal(charObj.shallow, true, 'reStripCharacterColdFields must set shallow=true so ST unshallowCharacter can refetch');
             assert.equal(charObj.__st_rust_restripped_shallow, true);
 
             assert.equal(await guard.hydrateCharacterColdFields(charObj), true);
-            assert.deepEqual(charObj.data.extensions.tavern_helper, rawScripts);
+            assert.deepEqual(charObj.data.character_book, rawBook);
             assert.equal(charObj.shallow, false, 'hydrateCharacterColdFields must restore shallow=false after re-strip hydration');
             assert.equal(charObj.__st_rust_restripped_shallow, undefined);
 
@@ -1508,14 +1525,235 @@ async function runScenario5() {
     console.log('[PASS] Scenario 5: MVU v4.0.2 hardening (reStrip shallow, APP_READY CHAT_CHANGED order, getCharacter, WI comments & MVH 64MiB) verified.');
 }
 
+async function runScenario6() {
+    console.log('--- Scenario 6: P27 v4.0.2 TH-script--* Isolation (Tri Nao) & Gear-1 Zero MVU/Regex Wipe ---');
+
+    // 6a. TH-script--* exclusion in IframeAssetHoister, CssCompositorGuard & CanvasThrottler
+    const env = createFakeBrowserEnv();
+    env.install();
+    try {
+        const makeMockIframe = (id, srcdocHtml) => {
+            const headStyles = [];
+            const headChildren = [];
+            const fakeDoc = {
+                URL: 'about:srcdoc',
+                adoptedStyleSheets: [],
+                head: {
+                    children: headChildren,
+                    appendChild(el) {
+                        headChildren.push(el);
+                        if (el.tagName === 'STYLE') headStyles.push(el);
+                        return el;
+                    },
+                },
+                body: { children: [{}] },
+                querySelectorAll(sel) {
+                    if (sel === 'style') return headStyles.filter((s) => s.parentNode !== null);
+                    return [];
+                },
+                querySelector() { return null; },
+            };
+            const el = new env.MockElement('iframe', id);
+            el.name = id;
+            el.setAttribute('srcdoc', srcdocHtml);
+            el.contentDocument = fakeDoc;
+            el.contentWindow = {
+                document: fakeDoc,
+                requestAnimationFrame: env.nativeRAF,
+                cancelAnimationFrame: () => {},
+            };
+            const styleEl = new env.MockElement('style');
+            styleEl.textContent = '.zhino-fab{position:fixed;width:44px;height:44px;z-index:9999;background:var(--zn-bg);}';
+            styleEl.parentNode = fakeDoc.head;
+            headChildren.push(styleEl);
+            headStyles.push(styleEl);
+            return { el, fakeDoc, styleEl };
+        };
+
+        const scriptHtml = '<!doctype html><html><head><style>.zhino-fab{position:fixed;z-index:9999;width:44px;height:44px;' +
+            '/* ' + 'A'.repeat(300) + ' */}</style></head><body><script>/* _th_impl JS-Slash-Runner predefine TH-script--Trí Não--86ae8f44 */</script></body></html>';
+        const hudHtml = '<!doctype html><html><head><style>.hud-card{display:grid;gap:8px;padding:12px;' +
+            '/* ' + 'B'.repeat(300) + ' */}</style></head><body><div>HUD</div></body></html>';
+
+        const hoister = new IframeAssetHoister({ chatSelector: '#chat', minStyleBytes: 128 });
+        const compGuard = new CssCompositorGuard({ chatSelector: '#chat' });
+        const throttler = new CanvasThrottler({ chatSelector: '#chat' });
+
+        const scriptFrame = makeMockIframe('TH-script--Trí Não--86ae8f44', scriptHtml);
+        const msgFrame = makeMockIframe('TH-message--1--0', hudHtml);
+        env.chatEl.appendChild(msgFrame.el);
+
+        assert.equal(hoister.isTargetHudIframe(scriptFrame.el, scriptHtml), false, 'IframeAssetHoister must ignore TH-script--*');
+        assert.equal(compGuard._isTargetHudIframe(scriptFrame.el), false, 'CssCompositorGuard must ignore TH-script--*');
+        assert.equal(throttler._isTargetHudIframe(scriptFrame.el), false, 'CanvasThrottler must ignore TH-script--*');
+        assert.equal(hoister.isTargetHudIframe(msgFrame.el, hudHtml), true, 'IframeAssetHoister must still target TH-message--*');
+
+        const processedScript = hoister.processIncomingSrcdoc(scriptFrame.el, scriptHtml);
+        assert.equal(processedScript, scriptHtml, 'TH-script--* srcdoc must stay 100% unmodified');
+        // Never register plan or strip `<style>` inside script iframe even on direct check
+        if (hoister.isTargetHudIframe(scriptFrame.el)) {
+            hoister.applyHoistedAssetsToIframe(scriptFrame.el);
+        }
+        assert.equal(scriptFrame.fakeDoc.querySelectorAll('style').length, 1, 'TH-script--* <head> > <style> must stay intact for Trí Não clone()');
+
+        const processedHud = hoister.processIncomingSrcdoc(msgFrame.el, hudHtml);
+        assert.ok(processedHud.includes('name="st-hoisted-style"'), 'TH-message--* styles must still be hoisted');
+    } finally {
+        env.restore();
+    }
+
+    // 6b & 6c & 6d. Gear 1 SCRUB_FLAG_CHAR_BOOK_ONLY (32) + POST /api/characters/edit & merge-attributes extensions Fail-Closed Guard
+    const { bridge } = createZeroRomWorkerBridge();
+    const client = new VaultClient({
+        workerFactory: () => bridge,
+        storagePreference: 'memory',
+        codecPreference: 'lz4',
+        arenaMaxBytes: 32 * 1024 * 1024,
+    });
+    try {
+        assert.equal(await client.ensureReady(), true);
+
+        const origMvu = {
+            scripts: [{ id: '86ae8f44-8c5a-4153-bf5c-34aac7f4831a', name: 'Trí Não', enabled: true, content: 'C'.repeat(2048) }],
+            variables: { hp: 100, inventory: ['Sword', 'Potion'] },
+        };
+        const origRegex = [
+            { id: 'rx_card_1', scriptName: 'Card HUD Regex', findRegex: '/<hud>([\\s\\S]*?)<\\/hud>/g', replaceString: '<div>$1</div>' + 'R'.repeat(1600) },
+        ];
+        const origBook = {
+            entries: [{ uid: 1, key: ['secret_gate'], content: 'W'.repeat(2048) }],
+        };
+        const fullCardObj = {
+            spec: 'chara_card_v2',
+            spec_version: '2.0',
+            data: {
+                name: 'MvuRegexCard',
+                character_book: origBook,
+                extensions: {
+                    fav: true,
+                    world: 'MvuBook',
+                    tavern_helper: origMvu,
+                    regex_scripts: origRegex,
+                },
+            },
+        };
+        const fullCardJson = JSON.stringify(fullCardObj);
+
+        const gear1Res = await client.streamResponse(
+            new Response(JSON.stringify([{
+                name: 'MvuRegexCard',
+                avatar: 'MvuRegexCard.png',
+                json_data: fullCardJson,
+                data: fullCardObj.data,
+            }]), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+            {
+                mode: 'CHAR_LIST',
+                scrubFlags: 1 | 32 | 256, // D41: SCRUB_FLAG_CHAR_JSON_DATA | SCRUB_FLAG_CHAR_BOOK_ONLY | SCRUB_FLAG_CAPTURE_BLOBS
+                coldThresholdBytes: 512,
+                dedupCharSubtrees: true,
+                isFullGallery: true,
+                bootFastLz4: true,
+            }
+        );
+        const [gear1Card] = await gear1Res.json();
+        assert.equal(gear1Card.json_data, '', 'Gear 1 must strip duplicated json_data');
+        assert.equal(gear1Card.data.character_book, '__ST_RUST_STRIPPED__', 'Gear 1 must cold-strip character_book');
+        assert.equal(
+            sha256(JSON.stringify(gear1Card.data.extensions.tavern_helper)),
+            sha256(JSON.stringify(origMvu)),
+            'Gear 1 MUST preserve data.extensions.tavern_helper 100% SHA-256'
+        );
+        assert.equal(
+            sha256(JSON.stringify(gear1Card.data.extensions.regex_scripts)),
+            sha256(JSON.stringify(origRegex)),
+            'Gear 1 MUST preserve data.extensions.regex_scripts 100% SHA-256'
+        );
+
+        // 6c. Guard FormData writeExtensionField when extensions carries __ST_RUST_STRIPPED__
+        const guard = new RehydrationGuard({ vaultClient: client });
+        guard.registerKnownStrippedAvatars(['MvuRegexCard.png'], true);
+
+        const taintedExtPayload = {
+            fav: true,
+            world: 'MvuBook',
+            tavern_helper: { scripts: [{ id: 'new_mvu', name: 'Updated MVU', content: 'console.log(2);' }], variables: { hp: 85 } },
+            regex_scripts: '__ST_RUST_STRIPPED__',
+        };
+        const fd = new FormData();
+        fd.append('avatar_url', 'MvuRegexCard.png');
+        fd.append('ch_name', 'MvuRegexCard');
+        fd.append('extensions', JSON.stringify(taintedExtPayload));
+        const editInit = { method: 'POST', body: fd };
+
+        const editRes = await guard.guardCharacterEditInit(editInit, async () => new Response('{}', { status: 404 }));
+        assert.equal(editRes.modified, true, 'guardCharacterEditInit must detect & repair __ST_RUST_STRIPPED__ in FormData extensions');
+        const repairedExt = JSON.parse(editInit.body.get('extensions'));
+        assert.deepEqual(repairedExt.tavern_helper, taintedExtPayload.tavern_helper, 'New MVU edits must be preserved');
+        assert.equal(
+            sha256(JSON.stringify(repairedExt.regex_scripts)),
+            sha256(JSON.stringify(origRegex)),
+            'Sentinel regex_scripts in FormData extensions must be restored 100% SHA-256'
+        );
+
+        // 6d. Guard JSON /api/characters/merge-attributes carrying __ST_RUST_STRIPPED__
+        const mergeInit = {
+            method: 'POST',
+            body: JSON.stringify({
+                avatar: 'MvuRegexCard.png',
+                data: {
+                    extensions: {
+                        tavern_helper: '__ST_RUST_STRIPPED__',
+                        regex_scripts: origRegex,
+                    },
+                },
+            }),
+        };
+        const mergeRes = await guard.guardCharacterMergeAttributesInit(mergeInit);
+        assert.equal(mergeRes.modified, true, 'guardCharacterMergeAttributesInit must restore __ST_RUST_STRIPPED__');
+        const repairedMerge = JSON.parse(mergeInit.body);
+        assert.equal(
+            sha256(JSON.stringify(repairedMerge.data.extensions.tavern_helper)),
+            sha256(JSON.stringify(origMvu)),
+            'merge-attributes tavern_helper sentinel must restore 100% SHA-256'
+        );
+
+        // Fail-Closed verification when unrecoverable (cache cleared + server offline)
+        const isolatedGuard = new RehydrationGuard({ vaultClient: null });
+        isolatedGuard.registerKnownStrippedAvatars(['LostCard.png'], false);
+        const badFd = new FormData();
+        badFd.append('avatar_url', 'LostCard.png');
+        badFd.append('extensions', JSON.stringify({ regex_scripts: '__ST_RUST_STRIPPED__' }));
+        await assert.rejects(
+            () => isolatedGuard.guardCharacterEditInit({ method: 'POST', body: badFd }, async () => new Response('', { status: 500 })),
+            /Fail-closed/i,
+            'Unrecoverable __ST_RUST_STRIPPED__ in FormData extensions MUST fail-closed'
+        );
+
+        const badMergeInit = {
+            method: 'POST',
+            body: JSON.stringify({ avatar: 'LostCard.png', data: { extensions: { tavern_helper: '__ST_RUST_STRIPPED__' } } }),
+        };
+        await assert.rejects(
+            () => isolatedGuard.guardCharacterMergeAttributesInit(badMergeInit, async () => new Response('', { status: 500 })),
+            /Fail-closed/i,
+            'Unrecoverable __ST_RUST_STRIPPED__ in merge-attributes MUST fail-closed'
+        );
+    } finally {
+        await client.shutdown();
+    }
+
+    console.log('[PASS] Scenario 6: P27 TH-script--* Trí Não CSS preservation, Gear-1 MVU/Regex preservation & Fail-Closed extensions guards verified.');
+}
+
 async function main() {
-    console.log('=== PHASE P26: v4.0.1 ZERO-MOCK MULTI-TURN ECOSYSTEM COMPATIBILITY SUITE ===\n');
+    console.log('=== PHASE P27: v4.0.2 ZERO-MOCK MULTI-TURN ECOSYSTEM COMPATIBILITY SUITE ===\n');
     await runScenario1();
     await runScenario2();
     await runScenario3();
     await runScenario4();
     await runScenario5();
-    console.log('\nALL 5 P26 ECOSYSTEM COMPATIBILITY SCENARIOS PASSED 100%!');
+    await runScenario6();
+    console.log('\nALL 6 P27 ECOSYSTEM COMPATIBILITY SCENARIOS PASSED 100%!');
 }
 
 main().catch((err) => {

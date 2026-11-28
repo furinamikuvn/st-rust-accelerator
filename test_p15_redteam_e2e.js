@@ -805,11 +805,11 @@ async function runRedTeamE2E() {
         console.log('Test 3 PASS');
     }
 
-    // ─── Test 4: Manifest v4.0.1 & Zero Core Modification Audit ───
-    console.log('--- Test 4: Manifest v4.0.1 & SillyTavern Core Cleanliness Audit ---');
+    // ─── Test 4: Manifest v4.0.2 & Zero Core Modification Audit ───
+    console.log('--- Test 4: Manifest v4.0.2 & SillyTavern Core Cleanliness Audit ---');
     {
         const manifest = JSON.parse(fs.readFileSync(path.resolve('./manifest.json'), 'utf8'));
-        assert.strictEqual(manifest.version, '4.0.1');
+        assert.strictEqual(manifest.version, '4.0.2');
         assert.strictEqual(manifest.js, 'index.js');
         assert.strictEqual(manifest.css, 'style.css');
         assert.strictEqual(typeof UnifiedChatObserver, 'function');

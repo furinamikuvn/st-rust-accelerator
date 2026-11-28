@@ -48,6 +48,7 @@ const DEFAULT_CONSTANTS = Object.freeze({
     scrubFlagChatColdMeta: 1 << 2,
     scrubFlagChatColdMsgBloat: 1 << 3,
     scrubFlagChatForceVars: 1 << 4,
+    scrubFlagCharBookOnly: 1 << 5,
     scrubFlagCaptureBlobs: 1 << 8,
     scrubFlagComputeBlake3: 1 << 9,
     strippedSentinel: '__ST_RUST_STRIPPED__',
@@ -2115,8 +2116,8 @@ export function createVaultWorkerRuntime(overrides = {}) {
                     const dedupCharSubtrees =
                         modeNum === constants.scrubModeCharList &&
                         payload.dedupCharSubtrees !== false &&
-                        (scrubFlags & (constants.scrubFlagCharJsonData | constants.scrubFlagCharColdSubtrees)) ===
-                            (constants.scrubFlagCharJsonData | constants.scrubFlagCharColdSubtrees);
+                        (scrubFlags & constants.scrubFlagCharJsonData) !== 0 &&
+                        (scrubFlags & (constants.scrubFlagCharColdSubtrees | constants.scrubFlagCharBookOnly)) !== 0;
 
                     await backend.beginBatch();
 

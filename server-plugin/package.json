@@ -1,6 +1,6 @@
 {
   "name": "st-rust-accelerator",
-  "version": "4.0.1",
+  "version": "4.0.2",
   "description": "Read-Only Rust Native Addon v4 (rayon + mmap shallow character scanner & chat-tail-fast)",
   "main": "index.js",
   "type": "module"

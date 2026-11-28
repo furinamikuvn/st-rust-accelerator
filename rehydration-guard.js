@@ -860,32 +860,139 @@ class RehydrationGuard {
                 changed = true;
                 strippedSubtree = true;
             }
-            if (charObj.data.extensions && typeof charObj.data.extensions === 'object') {
-                if (
-                    trackedPaths.has('data.extensions.tavern_helper') &&
-                    charObj.data.extensions.tavern_helper &&
-                    typeof charObj.data.extensions.tavern_helper === 'object'
-                ) {
-                    charObj.data.extensions.tavern_helper = STRIPPED_SENTINEL;
-                    changed = true;
-                    strippedSubtree = true;
-                }
-                if (
-                    trackedPaths.has('data.extensions.regex_scripts') &&
-                    charObj.data.extensions.regex_scripts &&
-                    typeof charObj.data.extensions.regex_scripts === 'object'
-                ) {
-                    charObj.data.extensions.regex_scripts = STRIPPED_SENTINEL;
-                    changed = true;
-                    strippedSubtree = true;
-                }
-            }
+            // D41: Never re-strip data.extensions.tavern_helper or regex_scripts when switching cards,
+            // so MVU scripts & Character Regex remain intact in RAM without write-back wipe risk.
         }
         if (strippedSubtree && !charObj.shallow) {
             charObj.shallow = true;
             charObj.__st_rust_restripped_shallow = true;
         }
         return changed;
+    }
+
+    _containsStrippedSentinel(val, seen = new WeakSet()) {
+        if (val === STRIPPED_SENTINEL) return true;
+        if (!val || typeof val !== 'object') return false;
+        if (seen.has(val)) return false;
+        seen.add(val);
+        if (Array.isArray(val)) {
+            for (let i = 0; i < val.length; i++) {
+                if (this._containsStrippedSentinel(val[i], seen)) return true;
+            }
+            return false;
+        }
+        for (const k of Object.keys(val)) {
+            if (this._containsStrippedSentinel(val[k], seen)) return true;
+        }
+        return false;
+    }
+
+    _repairStrippedTreeFromSource(target, source, seen = new WeakSet()) {
+        let repairedCount = 0;
+        let unresolvedCount = 0;
+        if (!target || typeof target !== 'object') {
+            return { repairedCount, unresolvedCount };
+        }
+        if (seen.has(target)) {
+            return { repairedCount, unresolvedCount };
+        }
+        seen.add(target);
+
+        const cloneValue = (v) => (v !== null && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v);
+
+        if (Array.isArray(target)) {
+            for (let i = 0; i < target.length; i++) {
+                const item = target[i];
+                if (item === STRIPPED_SENTINEL) {
+                    if (Array.isArray(source) && i < source.length && source[i] !== STRIPPED_SENTINEL) {
+                        target[i] = cloneValue(source[i]);
+                        repairedCount++;
+                    } else {
+                        unresolvedCount++;
+                    }
+                } else if (item && typeof item === 'object') {
+                    const sub = this._repairStrippedTreeFromSource(item, Array.isArray(source) ? source[i] : null, seen);
+                    repairedCount += sub.repairedCount;
+                    unresolvedCount += sub.unresolvedCount;
+                }
+            }
+            return { repairedCount, unresolvedCount };
+        }
+
+        for (const key of Object.keys(target)) {
+            const val = target[key];
+            if (val === STRIPPED_SENTINEL) {
+                if (source && typeof source === 'object' && Object.prototype.hasOwnProperty.call(source, key) && source[key] !== STRIPPED_SENTINEL) {
+                    target[key] = cloneValue(source[key]);
+                    repairedCount++;
+                } else {
+                    unresolvedCount++;
+                }
+            } else if (val && typeof val === 'object') {
+                const srcChild = source && typeof source === 'object' ? source[key] : null;
+                const sub = this._repairStrippedTreeFromSource(val, srcChild, seen);
+                repairedCount += sub.repairedCount;
+                unresolvedCount += sub.unresolvedCount;
+            }
+        }
+        return { repairedCount, unresolvedCount };
+    }
+
+    async _resolveSourceCardDataOrThrow(avatar, fetchFn, extraHeaders, resolvedJsonCache = null) {
+        let rawJson = resolvedJsonCache;
+        if (!rawJson) {
+            rawJson = await this.resolveCharacterJsonData(avatar, fetchFn, extraHeaders);
+        }
+        if (!rawJson) {
+            this.stats.failClosedEditBlocks++;
+            throw new Error(
+                `[ST-Rust] Fail-closed data-loss protection: aborted character write for "${avatar}" because original extensions/data could not be recovered.`
+            );
+        }
+        try {
+            const parsed = JSON.parse(rawJson);
+            const dataObj = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+            return { rawJson, dataObj };
+        } catch (_) {
+            this.stats.failClosedEditBlocks++;
+            throw new Error(
+                `[ST-Rust] Fail-closed data-loss protection: aborted character write for "${avatar}" due to malformed source card JSON.`
+            );
+        }
+    }
+
+    async _rehydrateExtensionsFieldOrThrow(rawExtensionsStr, avatar, fetchFn, extraHeaders, resolvedJsonCache = null) {
+        if (typeof rawExtensionsStr !== 'string' || !rawExtensionsStr.includes(STRIPPED_SENTINEL)) {
+            return { modified: false, value: rawExtensionsStr, resolvedJson: resolvedJsonCache };
+        }
+        let extObj;
+        try {
+            extObj = JSON.parse(rawExtensionsStr);
+        } catch (_) {
+            this.stats.failClosedEditBlocks++;
+            throw new Error(
+                `[ST-Rust] Fail-closed data-loss protection: aborted character write for "${avatar}" because extensions JSON was unparseable while carrying ${STRIPPED_SENTINEL}.`
+            );
+        }
+        if (!this._containsStrippedSentinel(extObj)) {
+            return { modified: false, value: rawExtensionsStr, resolvedJson: resolvedJsonCache };
+        }
+        if (!avatar) {
+            this.stats.failClosedEditBlocks++;
+            throw new Error(
+                `[ST-Rust] Fail-closed data-loss protection: aborted character write because extensions contained ${STRIPPED_SENTINEL} without an avatar key.`
+            );
+        }
+        const { rawJson, dataObj } = await this._resolveSourceCardDataOrThrow(avatar, fetchFn, extraHeaders, resolvedJsonCache);
+        const sourceExt = dataObj && dataObj.extensions && typeof dataObj.extensions === 'object' ? dataObj.extensions : null;
+        const rep = this._repairStrippedTreeFromSource(extObj, sourceExt);
+        if (!sourceExt || rep.unresolvedCount > 0 || this._containsStrippedSentinel(extObj)) {
+            this.stats.failClosedEditBlocks++;
+            throw new Error(
+                `[ST-Rust] Fail-closed data-loss protection: aborted character write for "${avatar}" because extensions still contained ${STRIPPED_SENTINEL}.`
+            );
+        }
+        return { modified: true, value: JSON.stringify(extObj), resolvedJson: rawJson };
     }
 
     /**
@@ -966,8 +1073,8 @@ class RehydrationGuard {
 
     /**
      * Guards `POST /api/characters/edit` payloads (FormData, URLSearchParams, or JSON string).
-     * Rehydrates empty/sentinel `json_data` and enforces fail-closed blocking if a stripped card
-     * cannot be recovered (e.g. missing CSRF token / 403 / offline).
+     * Rehydrates empty/sentinel `json_data` AND sentinel-tainted `extensions` / `data`,
+     * enforcing fail-closed blocking if a stripped card cannot be recovered.
      *
      * @param {RequestInit} init
      * @param {Function} [fetchFn]
@@ -980,33 +1087,69 @@ class RehydrationGuard {
             const avatar = String(init.body.get('avatar_url') || '').trim();
             const rawJson = init.body.get('json_data');
             const trimmed = typeof rawJson === 'string' ? rawJson.trim() : '';
+            const rawExt = init.body.get('extensions');
 
-            if (trimmed.length > 0 && trimmed !== STRIPPED_SENTINEL) {
-                return { modified: false, avatar, byteLength: trimmed.length };
+            let modified = false;
+            let resolvedJson = null;
+            let restoredBytes = trimmed.length;
+
+            if (rawJson !== null && (trimmed === '' || trimmed === STRIPPED_SENTINEL) && avatar) {
+                resolvedJson = await this._resolveStrippedJsonOrThrow(avatar, fetchFn, init.headers);
+                if (resolvedJson) {
+                    init.body.set('json_data', resolvedJson);
+                    restoredBytes = resolvedJson.length;
+                    modified = true;
+                }
             }
-            if (!avatar) return { modified: false, avatar: '', byteLength: 0 };
 
-            const restored = await this._resolveStrippedJsonOrThrow(avatar, fetchFn, init.headers);
-            if (!restored) return { modified: false, avatar, byteLength: 0 };
+            if (typeof rawExt === 'string' && rawExt.includes(STRIPPED_SENTINEL)) {
+                const extRes = await this._rehydrateExtensionsFieldOrThrow(rawExt, avatar, fetchFn, init.headers, resolvedJson);
+                if (extRes.modified) {
+                    init.body.set('extensions', extRes.value);
+                    resolvedJson = extRes.resolvedJson || resolvedJson;
+                    restoredBytes = Math.max(restoredBytes, extRes.value.length);
+                    modified = true;
+                }
+            }
 
-            init.body.set('json_data', restored);
-            this.stats.charactersRehydrated++;
-            debugLog(`Rehydrated FormData json_data (${restored.length} chars) for POST /api/characters/edit [${avatar}].`);
-            return { modified: true, avatar, byteLength: restored.length };
+            if (modified) {
+                this.stats.charactersRehydrated++;
+                debugLog(`Rehydrated FormData edit payload (${restoredBytes} chars) for POST /api/characters/edit [${avatar}].`);
+            }
+            return { modified, avatar, byteLength: restoredBytes };
         }
 
         if (typeof URLSearchParams !== 'undefined' && init.body instanceof URLSearchParams) {
             const avatar = String(init.body.get('avatar_url') || '').trim();
             const rawJson = String(init.body.get('json_data') || '').trim();
-            if ((rawJson === '' || rawJson === STRIPPED_SENTINEL) && avatar) {
-                const restored = await this._resolveStrippedJsonOrThrow(avatar, fetchFn, init.headers);
-                if (restored) {
-                    init.body.set('json_data', restored);
-                    this.stats.charactersRehydrated++;
-                    return { modified: true, avatar, byteLength: restored.length };
+            const rawExt = init.body.get('extensions');
+
+            let modified = false;
+            let resolvedJson = null;
+            let restoredBytes = rawJson.length;
+
+            if (init.body.has('json_data') && (rawJson === '' || rawJson === STRIPPED_SENTINEL) && avatar) {
+                resolvedJson = await this._resolveStrippedJsonOrThrow(avatar, fetchFn, init.headers);
+                if (resolvedJson) {
+                    init.body.set('json_data', resolvedJson);
+                    restoredBytes = resolvedJson.length;
+                    modified = true;
                 }
             }
-            return { modified: false, avatar, byteLength: rawJson.length };
+
+            if (typeof rawExt === 'string' && rawExt.includes(STRIPPED_SENTINEL)) {
+                const extRes = await this._rehydrateExtensionsFieldOrThrow(rawExt, avatar, fetchFn, init.headers, resolvedJson);
+                if (extRes.modified) {
+                    init.body.set('extensions', extRes.value);
+                    restoredBytes = Math.max(restoredBytes, extRes.value.length);
+                    modified = true;
+                }
+            }
+
+            if (modified) {
+                this.stats.charactersRehydrated++;
+            }
+            return { modified, avatar, byteLength: restoredBytes };
         }
 
         if (typeof init.body === 'string' && init.body.trim().startsWith('{')) {
@@ -1017,20 +1160,134 @@ class RehydrationGuard {
                 return { modified: false, avatar: '', byteLength: 0 };
             }
             const avatar = String(bodyObj.avatar_url || bodyObj.avatar || '').trim();
+            const hasJsonProp = Object.prototype.hasOwnProperty.call(bodyObj, 'json_data');
             const rawJson = typeof bodyObj.json_data === 'string' ? bodyObj.json_data.trim() : '';
-            if ((rawJson === '' || rawJson === STRIPPED_SENTINEL) && avatar) {
-                const restored = await this._resolveStrippedJsonOrThrow(avatar, fetchFn, init.headers);
-                if (restored) {
-                    bodyObj.json_data = restored;
-                    init.body = JSON.stringify(bodyObj);
-                    this.stats.charactersRehydrated++;
-                    return { modified: true, avatar, byteLength: restored.length };
+
+            let modified = false;
+            let resolvedJson = null;
+            let restoredBytes = rawJson.length;
+
+            if (hasJsonProp && (rawJson === '' || rawJson === STRIPPED_SENTINEL) && avatar) {
+                resolvedJson = await this._resolveStrippedJsonOrThrow(avatar, fetchFn, init.headers);
+                if (resolvedJson) {
+                    bodyObj.json_data = resolvedJson;
+                    restoredBytes = resolvedJson.length;
+                    modified = true;
                 }
             }
-            return { modified: false, avatar, byteLength: rawJson.length };
+
+            if (typeof bodyObj.extensions === 'string' && bodyObj.extensions.includes(STRIPPED_SENTINEL)) {
+                const extRes = await this._rehydrateExtensionsFieldOrThrow(bodyObj.extensions, avatar, fetchFn, init.headers, resolvedJson);
+                if (extRes.modified) {
+                    bodyObj.extensions = extRes.value;
+                    resolvedJson = extRes.resolvedJson || resolvedJson;
+                    modified = true;
+                }
+            } else if (bodyObj.extensions && typeof bodyObj.extensions === 'object' && this._containsStrippedSentinel(bodyObj.extensions)) {
+                const src = await this._resolveSourceCardDataOrThrow(avatar, fetchFn, init.headers, resolvedJson);
+                resolvedJson = src.rawJson;
+                const sourceExt = src.dataObj && src.dataObj.extensions && typeof src.dataObj.extensions === 'object' ? src.dataObj.extensions : null;
+                const rep = this._repairStrippedTreeFromSource(bodyObj.extensions, sourceExt);
+                if (!sourceExt || rep.unresolvedCount > 0 || this._containsStrippedSentinel(bodyObj.extensions)) {
+                    this.stats.failClosedEditBlocks++;
+                    throw new Error(`[ST-Rust] Fail-closed data-loss protection: aborted POST /api/characters/edit for "${avatar}" because extensions contained ${STRIPPED_SENTINEL}.`);
+                }
+                modified = true;
+            }
+
+            if (bodyObj.data && typeof bodyObj.data === 'object' && this._containsStrippedSentinel(bodyObj.data)) {
+                const src = await this._resolveSourceCardDataOrThrow(avatar, fetchFn, init.headers, resolvedJson);
+                resolvedJson = src.rawJson;
+                const rep = this._repairStrippedTreeFromSource(bodyObj.data, src.dataObj);
+                if (!src.dataObj || rep.unresolvedCount > 0 || this._containsStrippedSentinel(bodyObj.data)) {
+                    this.stats.failClosedEditBlocks++;
+                    throw new Error(`[ST-Rust] Fail-closed data-loss protection: aborted POST /api/characters/edit for "${avatar}" because data contained ${STRIPPED_SENTINEL}.`);
+                }
+                modified = true;
+            }
+
+            if (modified) {
+                init.body = JSON.stringify(bodyObj);
+                restoredBytes = init.body.length;
+                this.stats.charactersRehydrated++;
+            }
+            return { modified, avatar, byteLength: restoredBytes };
         }
 
         return { modified: false, avatar: '', byteLength: 0 };
+    }
+
+    /**
+     * Guards `POST /api/characters/merge-attributes` JSON payloads against `__ST_RUST_STRIPPED__`
+     * corruption in `data`, `extensions`, or character subtree keys.
+     *
+     * @param {RequestInit} init
+     * @param {Function} [fetchFn]
+     * @returns {Promise<{ modified: boolean, avatar: string }>}
+     */
+    async guardCharacterMergeAttributesInit(init, fetchFn = null) {
+        if (!init || typeof init.body !== 'string' || !init.body.trim().startsWith('{')) {
+            return { modified: false, avatar: '' };
+        }
+        let bodyObj;
+        try {
+            bodyObj = JSON.parse(init.body);
+        } catch (_) {
+            return { modified: false, avatar: '' };
+        }
+        const avatar = String(bodyObj.avatar_url || bodyObj.avatar || '').trim();
+        const extStringHasSentinel = typeof bodyObj.extensions === 'string' && bodyObj.extensions.includes(STRIPPED_SENTINEL);
+        if (!extStringHasSentinel && !this._containsStrippedSentinel(bodyObj)) {
+            return { modified: false, avatar };
+        }
+
+        const { rawJson, dataObj } = await this._resolveSourceCardDataOrThrow(avatar, fetchFn, init.headers, null);
+        const sourceExt = dataObj && dataObj.extensions && typeof dataObj.extensions === 'object' ? dataObj.extensions : null;
+        let modified = false;
+
+        if (extStringHasSentinel) {
+            const extRes = await this._rehydrateExtensionsFieldOrThrow(bodyObj.extensions, avatar, fetchFn, init.headers, rawJson);
+            if (extRes.modified) {
+                bodyObj.extensions = extRes.value;
+                modified = true;
+            }
+        }
+        if (bodyObj.extensions && typeof bodyObj.extensions === 'object' && this._containsStrippedSentinel(bodyObj.extensions)) {
+            const rep = this._repairStrippedTreeFromSource(bodyObj.extensions, sourceExt);
+            if (!sourceExt || rep.unresolvedCount > 0) {
+                this.stats.failClosedEditBlocks++;
+                throw new Error(`[ST-Rust] Fail-closed data-loss protection: aborted POST /api/characters/merge-attributes for "${avatar}".`);
+            }
+            modified = true;
+        }
+        if (bodyObj.data && typeof bodyObj.data === 'object' && this._containsStrippedSentinel(bodyObj.data)) {
+            const rep = this._repairStrippedTreeFromSource(bodyObj.data, dataObj);
+            if (!dataObj || rep.unresolvedCount > 0) {
+                this.stats.failClosedEditBlocks++;
+                throw new Error(`[ST-Rust] Fail-closed data-loss protection: aborted POST /api/characters/merge-attributes data for "${avatar}".`);
+            }
+            modified = true;
+        }
+
+        const syntheticSource = {
+            ...(dataObj || {}),
+            ...(sourceExt || {}),
+        };
+        const repTop = this._repairStrippedTreeFromSource(bodyObj, syntheticSource);
+        if (repTop.repairedCount > 0) modified = true;
+
+        if (repTop.unresolvedCount > 0 || this._containsStrippedSentinel(bodyObj)) {
+            this.stats.failClosedEditBlocks++;
+            throw new Error(
+                `[ST-Rust] Fail-closed data-loss protection: aborted POST /api/characters/merge-attributes for "${avatar}" because ${STRIPPED_SENTINEL} remained unresolved.`
+            );
+        }
+
+        if (modified) {
+            init.body = JSON.stringify(bodyObj);
+            this.stats.charactersRehydrated++;
+        }
+        return { modified, avatar };
     }
 
     /**

@@ -3,11 +3,11 @@
 //! JSON escape sequences + UTF-16 surrogate unescaping, cold-threshold probing, and streaming xxHash64/BLAKE3.
 
 use crate::constants::{
-    SCRUB_FLAG_CAPTURE_BLOBS, SCRUB_FLAG_CHAR_COLD_SUBTREES, SCRUB_FLAG_CHAR_JSON_DATA,
-    SCRUB_FLAG_CHAT_COLD_META, SCRUB_FLAG_CHAT_COLD_MSG_BLOAT, SCRUB_FLAG_COMPUTE_BLAKE3,
-    SCRUB_MODE_CHAR_LIST, SCRUB_MODE_CHAT_LOAD, STEP_BLOB_READY, STEP_DONE, STEP_ERROR,
-    STEP_NEED_FLUSH, STEP_NEED_INPUT, WASM_BLOB_BUF_BYTES, WASM_OUT_BUF_BYTES,
-    WASM_PROBE_BUF_BYTES,
+    SCRUB_FLAG_CAPTURE_BLOBS, SCRUB_FLAG_CHAR_BOOK_ONLY, SCRUB_FLAG_CHAR_COLD_SUBTREES,
+    SCRUB_FLAG_CHAR_JSON_DATA, SCRUB_FLAG_CHAT_COLD_META, SCRUB_FLAG_CHAT_COLD_MSG_BLOAT,
+    SCRUB_FLAG_COMPUTE_BLAKE3, SCRUB_MODE_CHAR_LIST, SCRUB_MODE_CHAT_LOAD, STEP_BLOB_READY,
+    STEP_DONE, STEP_ERROR, STEP_NEED_FLUSH, STEP_NEED_INPUT, WASM_BLOB_BUF_BYTES,
+    WASM_OUT_BUF_BYTES, WASM_PROBE_BUF_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh64::Xxh64;
@@ -1011,13 +1011,18 @@ impl StreamingScrubberState {
                 }
                 return None;
             }
-            if (self.scrub_flags & SCRUB_FLAG_CHAR_COLD_SUBTREES) != 0
-                && matches!(first_byte, b'{' | b'[' | b'"')
-            {
-                let match_subtree = (role == Role::CharData && key == KeyTag::CharacterBook)
-                    || (role == Role::CharExtensions
-                        && matches!(key, KeyTag::TavernHelper | KeyTag::RegexScripts));
-                if match_subtree {
+            if matches!(first_byte, b'{' | b'[' | b'"') {
+                if (self.scrub_flags & SCRUB_FLAG_CHAR_COLD_SUBTREES) != 0 {
+                    let match_subtree = (role == Role::CharData && key == KeyTag::CharacterBook)
+                        || (role == Role::CharExtensions
+                            && matches!(key, KeyTag::TavernHelper | KeyTag::RegexScripts));
+                    if match_subtree {
+                        return Some((ReplaceMode::StrippedSentinel, self.cold_threshold_bytes.max(2)));
+                    }
+                } else if (self.scrub_flags & SCRUB_FLAG_CHAR_BOOK_ONLY) != 0
+                    && role == Role::CharData
+                    && key == KeyTag::CharacterBook
+                {
                     return Some((ReplaceMode::StrippedSentinel, self.cold_threshold_bytes.max(2)));
                 }
             }
@@ -1807,5 +1812,56 @@ mod tests {
             .find(|(m, _)| m.field_path == "json_data")
             .expect("json_data blob must exist");
         assert_eq!(String::from_utf8(json_data_bytes.clone()).unwrap(), inner_json);
+    }
+
+    #[test]
+    fn test_d41_char_book_only_preserves_tavern_helper_and_regex_scripts() {
+        let inner_json = serde_json::json!({
+            "spec": "chara_card_v2",
+            "data": { "name": "D41Card", "bio": "B".repeat(2048) }
+        })
+        .to_string();
+        let book = serde_json::json!({
+            "entries": [{ "uid": 1, "content": "Lore ".repeat(600) }]
+        });
+        let helper = serde_json::json!({
+            "scripts": [{ "id": "mvu", "name": "MVU", "content": "console.log(1);".repeat(900) }],
+            "variables": { "hp": 100, "pad": "V".repeat(4096) }
+        });
+        let regex_scripts = serde_json::json!([
+            { "id": "r1", "findRegex": "/abc/g", "replaceString": "R".repeat(12000) }
+        ]);
+        let chars = serde_json::json!([
+            {
+                "name": "D41Card",
+                "avatar": "d41.png",
+                "json_data": inner_json,
+                "data": {
+                    "name": "D41Card",
+                    "character_book": book,
+                    "extensions": {
+                        "tavern_helper": helper,
+                        "regex_scripts": regex_scripts
+                    }
+                }
+            }
+        ]);
+
+        let input_bytes = serde_json::to_vec(&chars).expect("serialize chars");
+        let flags = SCRUB_FLAG_CHAR_JSON_DATA
+            | SCRUB_FLAG_CHAR_BOOK_ONLY
+            | SCRUB_FLAG_CAPTURE_BLOBS;
+        let (out_bytes, blobs, stats) =
+            run_scrubber_stream(&input_bytes, SCRUB_MODE_CHAR_LIST, flags, 512, 0, 0, 137);
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out_bytes).expect("scrubbed char list valid JSON");
+        assert_eq!(parsed[0]["json_data"], "");
+        assert_eq!(parsed[0]["__st_rust_stripped"], true);
+        assert_eq!(parsed[0]["data"]["character_book"], "__ST_RUST_STRIPPED__");
+        assert_eq!(parsed[0]["data"]["extensions"]["tavern_helper"], helper);
+        assert_eq!(parsed[0]["data"]["extensions"]["regex_scripts"], regex_scripts);
+        assert_eq!(stats.stripped_blobs, 2);
+        assert_eq!(blobs.len(), 2);
     }
 }

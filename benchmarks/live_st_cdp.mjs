@@ -439,9 +439,9 @@ async function runLiveSession({ mode, portOffset = 0, mushokuAvatar, mushokuChat
             );
         } else {
             assert.strictEqual(bootReport.hasStRustApi, true, 'Optimized must have st-rust-accelerator active');
-            assert.strictEqual(bootReport.apiVersion, '4.0.1', 'API version must be 4.0.1');
+            assert.strictEqual(bootReport.apiVersion, '4.0.2', 'API version must be 4.0.2');
             assert.strictEqual(bootReport.mainThreadWasmLoaded, false, 'Main thread must load 0 WASM instances');
-            assert.strictEqual(bootReport.drawerReady, true, 'Drawer v4.0.1 must mount in real ST UI');
+            assert.strictEqual(bootReport.drawerReady, true, 'Drawer v4.0.2 must mount in real ST UI');
             assert.strictEqual(bootReport.codecSelectVal, 'lz4', 'Codec selector should initialize to lz4 in v4');
             assert.strictEqual(bootReport.vStats.storageBackend, 'memory', 'Real Chrome v4 MUST default to Zero-ROM memory backend');
             assert.strictEqual(bootReport.vStats.zeroRomMode, true, 'zeroRomMode must be true');

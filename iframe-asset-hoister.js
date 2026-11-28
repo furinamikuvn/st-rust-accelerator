@@ -396,11 +396,17 @@ class IframeAssetHoister {
         if (!iframe || iframe.tagName !== 'IFRAME') return false;
         if (iframe.hasAttribute && iframe.hasAttribute('data-st-hoist-ignore')) return false;
         if (iframe.hasAttribute && iframe.getAttribute('data-st-staging-wake') === '1') return false;
-        if (this.options.targetAllSrcdoc) return true;
 
         const id = iframe.id || '';
         const name = iframe.name || '';
-        if (id.startsWith('TH-') || name.startsWith('TH-')) return true;
+        // Never touch JS-Slash-Runner background script iframes (TH-script--*):
+        // scripts like Trí Não clone `<head> > <style>` into parent document.head.
+        if (id.startsWith('TH-script--') || name.startsWith('TH-script--')) return false;
+        if (!id && !name && typeof html === 'string' && /TH-script--/i.test(html)) return false;
+
+        if (this.options.targetAllSrcdoc) return true;
+
+        if (id.startsWith('TH-message--') || name.startsWith('TH-message--')) return true;
         if (iframe.hasAttribute && iframe.hasAttribute('data-st-hud')) return true;
 
         if (typeof iframe.closest === 'function') {
@@ -411,7 +417,7 @@ class IframeAssetHoister {
             } catch (_) {}
         }
 
-        if (html && /tailwindcss|TH-message--|_th_impl|adjust_iframe_height|JS-Slash-Runner|predefine/i.test(html)) {
+        if (html && /tailwindcss|TH-message--|adjust_iframe_height/i.test(html)) {
             return true;
         }
 

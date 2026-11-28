@@ -1,6 +1,6 @@
-# ST-Rust-Accelerator v4.0.1 — Dual-Gear Zero-ROM Rust Hypervisor for SillyTavern
+# ST-Rust-Accelerator v4.0.2 — Dual-Gear Zero-ROM Rust Hypervisor for SillyTavern
 
-**ST-Rust-Accelerator v4.0.1** (`v4-zero-tradeoff`) is a **Zero-ROM, Zero-Core-Modification** acceleration and memory hypervisor for large SillyTavern workspaces (70+ PNG character cards, 45+ MB chats, multi-thousand-entry Worldbooks, and heavy `JS-Slash-Runner` Tailwind / Canvas HUDs).
+**ST-Rust-Accelerator v4.0.2** (`v4-zero-tradeoff`) is a **Zero-ROM, Zero-Core-Modification** acceleration and memory hypervisor for large SillyTavern workspaces (70+ PNG character cards, 45+ MB chats, multi-thousand-entry Worldbooks, and heavy `JS-Slash-Runner` Tailwind / Canvas HUDs).
 
 It eliminates every trade-off from v3: **0 B OPFS/IndexedDB disk swap**, **-58.3% faster Boot** in Gear 2, **native unpatched `window.requestAnimationFrame`** for 120Hz UI smoothness, **invisible 4-slot double-buffered HUD auto-wake** (zero `Ngủ đông` pills), **live `WORLDINFO_ENTRIES_LOADED` active pre-filtering**, and **strict single-active-chat heap discipline** — with 100% lossless SHA-256 card/chat safety.
 
@@ -73,11 +73,11 @@ Works immediately on desktop, Android Termux/Kiwi, and remote LAN without `Share
 For local PCs with large PNG decks (70+ cards), enabling the optional Read-Only server plugin cuts Boot Time by **-58.3%**:
 1. Enable `enableServerPlugins: true` in SillyTavern `config.yaml`.
 2. Copy `server-plugin/index.js`, `server-plugin/package.json`, and `st_server_addon.node` into `SillyTavern/plugins/st-rust-accelerator/`.
-3. Restart SillyTavern. Open **Extensions $\rightarrow$ 🚀 ST Rust Accelerator v4.0.1** to confirm `🟢 Gear 2: Turbo Rust Native (Read-Only) + WASM SIMD`.
+3. Restart SillyTavern. Open **Extensions $\rightarrow$ 🚀 ST Rust Accelerator v4.0.2** to confirm `🟢 Gear 2: Turbo Rust Native (Read-Only) + WASM SIMD`.
 
 ---
 
-## Settings Drawer v4.0.1 & Live Telemetry
+## Settings Drawer v4.0.2 & Live Telemetry
 
 - **Runtime Badge**: Automatically shows `🟢 Gear 2: Turbo Rust Native (Read-Only) + WASM SIMD` when the optional plugin responds, or `🟢 Gear 1: Pure WASM SIMD (Zero-ROM)`.
 - **Zero-ROM & Arena**: Reports `ROM Disk Used: 0.00 MB (0 B)` and live `In-Memory LZ4 Ring Arena` (`<= 32 MiB` cap, `LZ4` default / `Zstd` opt-in).

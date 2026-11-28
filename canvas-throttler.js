@@ -403,7 +403,8 @@ class CanvasThrottler {
         if (typeof iframe.getAttribute === 'function' && iframe.getAttribute('data-st-staging-wake') === '1') return false;
         const id = iframe.id || '';
         const name = iframe.name || '';
-        if (id.startsWith('TH-') || name.startsWith('TH-')) return true;
+        if (id.startsWith('TH-script--') || name.startsWith('TH-script--')) return false;
+        if (id.startsWith('TH-message--') || name.startsWith('TH-message--')) return true;
         if (typeof iframe.hasAttribute === 'function' && (iframe.hasAttribute('srcdoc') || iframe.hasAttribute('data-st-hud'))) {
             return true;
         }

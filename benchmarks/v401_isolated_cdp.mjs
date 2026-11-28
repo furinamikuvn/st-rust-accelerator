@@ -458,12 +458,36 @@ function prepareIsolatedWorkspace() {
         spec_version: '2.0',
         data: {
             name: fixtureCharFolder,
-            description: 'Isolated v4.0.1 Ecosystem Verification Card',
+            description: 'Isolated v4.0.2 Ecosystem Verification Card',
             personality: 'Analytical',
             scenario: 'Mondstadt_Plaza',
             first_mes: 'Opening scene at Mondstadt_Plaza with [InitVar] active.',
             mes_example: '',
-            extensions: {},
+            character_book: {
+                name: 'FixtureBook',
+                entries: [{ uid: 1, key: ['cdp_cold_lore'], content: 'B'.repeat(1500), disable: false }],
+            },
+            extensions: {
+                tavern_helper: {
+                    scripts: [],
+                    variables: { cdp_mvu_guard: 'M'.repeat(1500) },
+                },
+                regex_scripts: [
+                    {
+                        id: 'rx_cdp_1',
+                        scriptName: 'CDP Safe Regex',
+                        findRegex: '/never_hit_cdp_regex/',
+                        replaceString: 'R'.repeat(1500),
+                        trimStrings: [],
+                        placement: [2],
+                        disabled: true,
+                        markdownOnly: false,
+                        promptOnly: false,
+                        runOnEdit: false,
+                        substituteRegex: 0,
+                    },
+                ],
+            },
         },
     };
     fs.writeFileSync(path.join(charsDir, fixtureAvatar), buildMinimalV2FixturePng(fixtureCard));
@@ -490,6 +514,7 @@ function prepareIsolatedWorkspace() {
         world_info_recursive: true,
         world_info_include_names: true,
         extension_settings: {
+            character_allowed_regex: [fixtureAvatar],
             disabledExtensions: [
                 'third-party/st-rust-accelerator',
                 'third-party/LittleWhiteBox',
@@ -662,10 +687,10 @@ async function runIsolatedPass({ mode, portOffset, ws }) {
         if (isBaseline) {
             assert.strictEqual(bootReport.hasStRustApi, false, 'Baseline must disable st-rust-accelerator');
         } else {
-            assert.strictEqual(bootReport.hasStRustApi, true, 'v4.0.1 API must be loaded');
-            assert.strictEqual(bootReport.apiVersion, '4.0.1', `Expected version 4.0.1, got ${bootReport.apiVersion}`);
+            assert.strictEqual(bootReport.hasStRustApi, true, 'v4.0.2 API must be loaded');
+            assert.strictEqual(bootReport.apiVersion, '4.0.2', `Expected version 4.0.2, got ${bootReport.apiVersion}`);
             assert.strictEqual(bootReport.mainThreadWasmLoaded, false, 'Main thread must load 0 WASM instances');
-            assert.strictEqual(bootReport.drawerReady, true, 'Drawer v4.0.1 must mount');
+            assert.strictEqual(bootReport.drawerReady, true, 'Drawer v4.0.2 must mount');
             assert.strictEqual(bootReport.nativeRafPreserved, true, 'window.requestAnimationFrame must stay native');
             assert.strictEqual(bootReport.rehydratePillCount, 0, '0 .st-rehydrate-pill badges allowed');
             assert.strictEqual(bootReport.vStats.storageBackend, 'memory');
@@ -813,6 +838,43 @@ async function runIsolatedPass({ mode, portOffset, ws }) {
             const api = window.__ST_RUST_ACCELERATOR;
             if (api && api.vaultClient) await api.vaultClient.refreshStats().catch(() => {});
 
+            // P27 real Chrome DOM check: TH-script--* (Trí Não) must keep <head> > <style> intact,
+            // and active/gallery fixture card must preserve tavern_helper + regex_scripts natively.
+            let p27Report = null;
+            if (!${isBaseline}) {
+                const activeChar = ctx.characters[idx];
+                const charThLen = activeChar?.data?.extensions?.tavern_helper?.variables?.cdp_mvu_guard?.length || 0;
+                const charRxId = activeChar?.data?.extensions?.regex_scripts?.[0]?.id || null;
+
+                const testScriptIframe = document.createElement('iframe');
+                testScriptIframe.id = 'TH-script--Trí Não--cdp-test';
+                testScriptIframe.name = 'TH-script--Trí Não--cdp-test';
+                testScriptIframe.style.display = 'none';
+                testScriptIframe.srcdoc = '<!doctype html><html><head><style id="zn-test-style">.zhino-fab{position:fixed;width:44px;height:44px;z-index:9999;/* ' +
+                    'Z'.repeat(400) + ' */}</style></head><body><script>/* _th_impl JS-Slash-Runner predefine */</script></body></html>';
+                document.body.appendChild(testScriptIframe);
+                await new Promise((resolve) => {
+                    let settled = false;
+                    const done = () => { if (!settled) { settled = true; resolve(); } };
+                    testScriptIframe.addEventListener('load', done, { once: true });
+                    setTimeout(done, 800);
+                });
+                await new Promise((r) => setTimeout(r, 150));
+                const sDoc = testScriptIframe.contentDocument;
+                const styleEls = sDoc ? Array.from(sDoc.querySelectorAll('head > style')) : [];
+                const triNaoStyleIntact = styleEls.some((el) => String(el.textContent || '').includes('.zhino-fab'));
+                const adoptedCount = sDoc && sDoc.adoptedStyleSheets ? sDoc.adoptedStyleSheets.length : 0;
+                testScriptIframe.remove();
+
+                p27Report = {
+                    charThLen,
+                    charRxId,
+                    triNaoStyleIntact,
+                    adoptedCount,
+                    isTargetHud: api?.assetHoister ? api.assetHoister.isTargetHudIframe({ tagName: 'IFRAME', id: 'TH-script--Trí Não--cdp', name: 'TH-script--Trí Não--cdp' }, 'JS-Slash-Runner predefine') : null,
+                };
+            }
+
             return {
                 chatLen: chat.length,
                 allVarsArray,
@@ -825,6 +887,7 @@ async function runIsolatedPass({ mode, portOffset, ws }) {
                 hasTavernHelper,
                 thMsg0Turn,
                 wiMultiTurnReport,
+                p27Report,
                 romBytesUsed: api ? api.vaultClient.getStats().romBytesUsed : 0,
                 rehydratePillCount: document.querySelectorAll('.st-rehydrate-pill').length,
                 nativeRafPreserved: typeof window.requestAnimationFrame === 'function' && window.requestAnimationFrame.toString().includes('[native code]'),
@@ -847,6 +910,11 @@ async function runIsolatedPass({ mode, portOffset, ws }) {
         if (!isBaseline) {
             assert.strictEqual(chatReport.mvhColdRef, true, '4.5 MiB multiverse_hypervisor should stay vaulted off-heap');
             assert.strictEqual(chatReport.wbMetaIntact, true, 'world_backstage_v1 should auto-warm cleanly');
+            assert.strictEqual(chatReport.p27Report?.charThLen, 1500, 'Character tavern_helper MVU payload must stay intact in RAM');
+            assert.strictEqual(chatReport.p27Report?.charRxId, 'rx_cdp_1', 'Character regex_scripts must stay intact in RAM');
+            assert.strictEqual(chatReport.p27Report?.triNaoStyleIntact, true, 'Real TH-script--Trí Não iframe must preserve <head> > <style> for parent cloning');
+            assert.strictEqual(chatReport.p27Report?.adoptedCount, 0, 'TH-script--* must receive 0 hoisted adoptedStyleSheets');
+            assert.strictEqual(chatReport.p27Report?.isTargetHud, false);
 
             const wi = chatReport.wiMultiTurnReport;
             assert.strictEqual(wi.rawDisabledCount, 0, 'generateRaw/outside generation must bypass 100%');
@@ -922,6 +990,7 @@ async function runIsolatedPass({ mode, portOffset, ws }) {
             errSummary,
         };
     } catch (err) {
+        console.error(`[${mode}] Failed during phase: ${phase}`);
         console.error(`[${mode}] Console errors:`, JSON.stringify(consoleErrors.slice(-15)));
         console.error(`[${mode}] Page exceptions:`, JSON.stringify(pageExceptions.slice(-15)));
         console.error(`[${mode}] ST server log tail:\n${stLogs.join('').slice(-2500)}`);

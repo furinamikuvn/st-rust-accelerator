@@ -765,7 +765,7 @@ async function handleCharacterReadResponse(fetchCtx, args, init) {
             if (workerReady) {
                 const scrubFlags = isSingleChar
                     ? (1 | 256) // Strip only duplicated json_data on active card unshallow; keep active card subtrees ready
-                    : (1 | 2 | 256); // Strip json_data + cold subtrees (character_book/tavern_helper/regex_scripts) across full gallery
+                    : (1 | 32 | 256); // D41: Strip json_data + character_book only; keep tavern_helper (MVU) & regex_scripts native on Gear 1
                 const streamed = await vaultClient.streamResponse(
                     response,
                     {
@@ -966,6 +966,7 @@ async function handleCharacterEditRequest(fetchCtx, resource, init) {
 }
 
 async function handleCharacterMergeAttributes(fetchCtx, resource, init) {
+    await rehydrationGuard.guardCharacterMergeAttributesInit(init, originalFetch);
     const reqObj = tryParseJsonBody(init && init.body);
     const response = await originalFetch.call(fetchCtx, resource, init);
     if (isResponseOk(response) && reqObj) {
@@ -1154,7 +1155,7 @@ function installSettingsDrawer() {
     drawer.className = 'inline-drawer st-rust-drawer';
     drawer.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>🚀 ST Rust Accelerator v4.0.1 (Dual-Gear Zero-ROM Rust Hypervisor)</b>
+            <b>🚀 ST Rust Accelerator v4.0.2 (Dual-Gear Zero-ROM Rust Hypervisor)</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content" style="padding: 10px; font-size: 0.9em; display: none;">
@@ -1229,7 +1230,7 @@ function installSettingsDrawer() {
             </div>
 
             <div class="st-rust-v3-panel" style="margin-bottom: 12px;">
-                <div style="font-weight: bold; margin-bottom: 6px; color: #38bdf8;">📊 Telemetry Đo Lường Thực Tế v4.0.1 (100% Runtime):</div>
+                <div style="font-weight: bold; margin-bottom: 6px; color: #38bdf8;">📊 Telemetry Đo Lường Thực Tế v4.0.2 (100% Runtime):</div>
                 <div class="st-rust-v3-telemetry-grid">
                     <div>• Dữ liệu cắt tỉa: <b id="st-rust-stat-stripped" style="color: #4ade80;">0.00 MB</b></div>
                     <div>• Card / Chat bóc tách: <b id="st-rust-stat-cards">0 / 0</b></div>
@@ -1367,7 +1368,7 @@ function installSettingsDrawer() {
     });
 
     checkServerStatus();
-    debugLog('Settings drawer v4.0.1 installed.');
+    debugLog('Settings drawer v4.0.2 installed.');
 }
 
 /**
@@ -2662,7 +2663,7 @@ async function initExtension() {
                 probeDualGearStatus,
                 getDualGearState,
                 getStats: () => ({
-                    version: '4.0.1',
+                    version: '4.0.2',
                     wasmReady: vaultClient.isReady(),
                     mainThreadWasmLoaded: false,
                     dualGear: getDualGearState(),

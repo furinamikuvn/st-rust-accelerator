@@ -40,6 +40,7 @@ pub const SCRUB_FLAG_CHAR_COLD_SUBTREES: u32 = 1 << 1;
 pub const SCRUB_FLAG_CHAT_COLD_META: u32 = 1 << 2;
 pub const SCRUB_FLAG_CHAT_COLD_MSG_BLOAT: u32 = 1 << 3;
 pub const SCRUB_FLAG_CHAT_FORCE_VARS: u32 = 1 << 4;
+pub const SCRUB_FLAG_CHAR_BOOK_ONLY: u32 = 1 << 5;
 pub const SCRUB_FLAG_CAPTURE_BLOBS: u32 = 1 << 8;
 pub const SCRUB_FLAG_COMPUTE_BLAKE3: u32 = 1 << 9;
 
